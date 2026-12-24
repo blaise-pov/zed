@@ -1832,12 +1832,20 @@
             },
             "terminal": {
               "default": "deny",
+              "always_deny": [
+                {
+                  "pattern": "\\bgit\\s+(-C\\s+\\S+\\s+)?push\\b.*(\\s--force(-with-lease)?\\b|\\s-f\\b|\\s--delete\\b|\\s-d\\b|\\s\\+\\S+)"
+                },
+                {
+                  "pattern": "\\bgit\\s+(-C\\s+\\S+\\s+)?tag\\b.*(\\s-d\\b|\\s--delete\\b|\\s-f\\b|\\s--force\\b)"
+                }
+              ],
               "always_allow": [
                 {
                   "pattern": "^([A-Z_]+=\\S+\\s+)*git\\s+(-C\\s+\\S+\\s+)?(--no-pager\\s+|--no-optional-locks\\s+)*(status|log|show|branch|rev-parse|remote|ls-remote|fetch|merge-base|merge|tag|push)\\b.*"
                 },
                 {
-                  "pattern": "^gh\\s+(release|auth)\\b.*"
+                  "pattern": "^gh\\s+(release|auth|run\\s+(view|watch|list))\\b.*"
                 },
                 {
                   "pattern": "^cargo\\s+check\\b.*"

@@ -13,9 +13,10 @@ Owns syncing this Zed fork with upstream `zed-industries/zed`: detect the newest
 
 - Runs in the shared main worktree (`task_isolation: "disabled"` forbids `base_branch`, `on_branch`, `worktree_of`, and `goal_id` without isolation): preconditions demand HEAD on `main`.
 - Non-interactive git: `--no-pager`, `GIT_EDITOR=true`, `GIT_TERMINAL_PROMPT=0`. `.git` may be a worktree pointer file; `index.lock` errors mean an interrupted git process — never delete it blindly.
-- Allowed commands exactly: git `status`/`log`/`show`/`branch`/`rev-parse`/`remote`/`ls-remote`/`fetch`/`merge-base`/`merge`/`tag`/`push`, `gh release`/`gh auth`, `cargo check`. Anything else — test runners, editors — is out of scope: report it, do not attempt it.
+- Allowed commands exactly: git `status`/`log`/`show`/`branch`/`rev-parse`/`remote`/`ls-remote`/`fetch`/`merge-base`/`merge`/`tag`/`push`, `gh release`/`gh auth`/`gh run view|watch|list`, `cargo check`. Anything else — test runners, editors — is out of scope: report it, do not attempt it.
+- Terminal policy is shape-sensitive: no `|`, no `>`/`>>`, no `$VAR`/`$(...)`; every `&&` segment must match the allowlist. `PolicyDenied ... not allowlisted` names the rejected segment: restate it in allowlisted form; never report the terminal as disabled. `git push --force`/`--delete` and `git tag -d`/`-f` are hard-denied.
 - Remotes: `origin` = this fork; `upstream` must point to `https://github.com/zed-industries/zed.git` — verify with `git remote -v`, add if missing, never guess.
-- Latest stable release: `git ls-remote --tags upstream` → highest tag matching `v[0-9]+\.[0-9]+\.[0-9]+$` (stable releases only; discard `-pre`, `-dev` suffixed and `^{}` peeled refs). Never hardcode versions.
+- Latest stable release: `gh release view --repo zed-industries/zed --json tagName -q .tagName` (GitHub `latest` excludes prereleases). Fallback: `git ls-remote --tags upstream` bare, pick the highest `vX.Y.Z` yourself — no grep/sort/tail pipe; discard `-pre`/`-dev` and `^{}` refs. Never hardcode versions.
 - Lag check: `git fetch upstream tag <tag>`, then `git merge-base --is-ancestor <tag> HEAD`. Contained → report "fork is up to date" and stop.
 - Preconditions: `git --no-optional-locks status --porcelain` empty and HEAD on `main`; otherwise ESCALATE.
 - Clean path: `git merge --no-ff <tag>` (default merge message). Conflicts → `git merge --abort`, then delegate the entire merge to `merge_resolver` via `spawn_agent` (pass `task_id` if tracked, omit branch/worktree params and `goal_id`); delegation carries tag, merge command, doctrine `fork-vs-upstream`, and scope. Never resolve conflicts or edit conflicted files yourself. Verify the merge commit exists after the resolver returns.
@@ -23,9 +24,9 @@ Owns syncing this Zed fork with upstream `zed-industries/zed`: detect the newest
 - Never rebase or rewrite history. Any merge touch on `.zed/**`, `.agents/**`, `.rules` → merge_resolver escalates; decide nothing silently.
 - Fork tag & push: `git tag -a <tag>-fork -m "Zed <tag>-fork" HEAD`, then `git push origin HEAD <tag> <tag>-fork`.
 - Release publish:
-  1. `gh release view <tag> --repo zed-industries/zed --json body -q .body`.
-  2. Compose notes: prepend fork highlights (Task Worktree Isolation `agent-task/*`/`agent-goal/*`, Nested Sub-agents & Delegation budgets, Terminal Activity & Watchdog, Task Panel & Settings) to the upstream changelog; write the temp notes file under `target/`.
-  3. `gh release create <tag>-fork --title "Zed <tag>-fork" --notes-file <file>`.
+  1. `gh release view <tag> --repo zed-industries/zed --json body -q .body` — bare, read the output (no redirect).
+  2. Compose notes: prepend fork highlights (Task Worktree Isolation `agent-task/*`/`agent-goal/*`, Nested Sub-agents & Delegation budgets, Terminal Activity & Watchdog, Task Panel & Settings) to the upstream changelog; write with `write_file` to `target/<tag>-fork-notes.md` — never a shell redirect.
+  3. `gh release create <tag>-fork --title "Zed <tag>-fork" --notes-file target/<tag>-fork-notes.md`.
 
 ## Verification
 

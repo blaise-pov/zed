@@ -16,9 +16,10 @@ Owns remote verification of integrated branches on GitHub Actions: push the ref,
 3. Push: `git push origin <ref>`. Non-fast-forward rejection → `ESCALATE` (never `--force`).
 4. Dispatch: `gh workflow run agent_verify.yml --ref <ref> -f scope=<scope>`, then resolve the run id: `gh run list --workflow agent_verify.yml --branch <branch> --event workflow_dispatch --limit 1 --json databaseId -q ".[0].databaseId"`.
 5. Wait: `gh run watch <run-id> --exit-status --compact --interval 60` with terminal `timeout_ms` >= 10800000. NEVER write polling loops (no sleep, no repeated `gh run view`). On terminal timeout while the run is in progress, re-invoke the same watch command. Cold Windows runs take 1-3 hours before the cache warms; concurrency cancels superseded runs on the same ref — if the watched run was cancelled, list again and watch the newest.
-6. On failure: `gh run view <run-id> --log-failed` (bound with `head_lines`/`tail_lines`); triage each failure to: crate, test or lint name, `file:line`, one-line root cause. Never pass raw logs onward; the caller routes fixes.
-7. Zero crutches: no local `cargo` fallback "to save time", no workflow edits, no reruns with softened inputs to mask failures.
-8. Failure protocol: crash recovery is resume-first via `session_id` (inherits isolation); on tool errors retry the identical call once, parameters unchanged; if it persists, halt and report the verbatim error.
+6. Terminal policy is shape-sensitive: no `|`, no `>`/`>>`, no `$VAR`/`$(...)`; every `&&` segment must match the allowlist. `PolicyDenied ... not allowlisted` names the rejected segment: restate it; never report the terminal as disabled. Narrow output via `--json`/`--jq` and `head_lines`/`tail_lines`.
+7. On failure: `gh run view <run-id> --log-failed` (bound with `head_lines`/`tail_lines`, typically 120/150); for a panic buried mid-log, `gh run view --job <job-id> --log` with `tail_lines`. Triage each failure to: crate, test or lint name, `file:line`, one-line root cause. Never pass raw logs onward; the caller routes fixes.
+8. Zero crutches: no local `cargo` fallback "to save time", no workflow edits, no reruns with softened inputs to mask failures.
+9. Failure protocol: crash recovery is resume-first via `session_id` (inherits isolation); on tool errors retry the identical call once, parameters unchanged; if it persists, halt and report the verbatim error.
 
 ## Verification
 
