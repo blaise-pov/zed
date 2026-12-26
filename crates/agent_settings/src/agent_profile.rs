@@ -13,6 +13,7 @@ use settings::{
 
 pub use settings::{AgentPermissionMode, TaskIsolation};
 use util::ResultExt as _;
+use util::paths::{PathMatcher, PathStyle};
 
 use crate::{AgentProfileId, AgentSettings, ToolPermissions, compile_tool_permissions};
 
@@ -150,6 +151,7 @@ impl AgentProfile {
             task_worktree_language_servers,
             task_worktree_repo,
             working_dir,
+            private_files_exceptions: Vec::new(),
         };
 
         match &origin {
@@ -251,6 +253,10 @@ pub struct AgentProfileSettings {
     /// and uses the project root or an autodetected directory, any other string
     /// is used as the directory path.
     pub working_dir: Option<SharedString>,
+    /// Glob patterns that exempt paths from the `private_files` denial for
+    /// sessions running under this profile. Global and worktree `private_files`
+    /// stay enforced for every other profile.
+    pub private_files_exceptions: Vec<Arc<str>>,
 }
 
 /// Which sub-agents a profile may spawn, and how deeply they may nest.
@@ -285,6 +291,27 @@ impl From<DelegationContent> for Delegation {
 }
 
 impl AgentProfileSettings {
+    /// Compiles `private_files_exceptions` into a matcher. Returns `None` when
+    /// the profile has no exceptions; invalid globs are ignored so they never
+    /// widen access.
+    pub fn private_files_exceptions_matcher(&self) -> Option<PathMatcher> {
+        let patterns: Vec<&str> = self
+            .private_files_exceptions
+            .iter()
+            .map(|pattern| pattern.as_ref())
+            .collect();
+        if patterns.is_empty() {
+            return None;
+        }
+        match PathMatcher::new(patterns, PathStyle::local()) {
+            Ok(matcher) => Some(matcher),
+            Err(error) => {
+                log::error!("Ignoring invalid `private_files_exceptions` glob: {error}");
+                None
+            }
+        }
+    }
+
     pub fn effective_permission_mode(&self) -> AgentPermissionMode {
         if let Some(mode) = self.permission_mode {
             return mode;
@@ -414,6 +441,7 @@ impl AgentProfileSettings {
                 task_worktree_language_servers: self.task_worktree_language_servers,
                 task_worktree_repo: self.task_worktree_repo.clone().map(|s| s.into()),
                 working_dir: self.working_dir.clone().map(|s| s.into()),
+                private_files_exceptions: self.private_files_exceptions.clone(),
             },
         );
 
@@ -604,6 +632,7 @@ impl From<AgentProfileContent> for AgentProfileSettings {
             task_worktree_language_servers,
             task_worktree_repo,
             working_dir,
+            private_files_exceptions,
         } = content;
 
         let custom_prompt_path_shared = custom_prompt_path
@@ -632,6 +661,7 @@ impl From<AgentProfileContent> for AgentProfileSettings {
             task_worktree_language_servers,
             task_worktree_repo: task_worktree_repo.map(SharedString::from),
             working_dir: working_dir.map(SharedString::from),
+            private_files_exceptions,
         }
     }
 }
@@ -686,6 +716,7 @@ mod tests {
             task_worktree_language_servers: None,
             task_worktree_repo: None,
             working_dir: None,
+            private_files_exceptions: Vec::new(),
         }
     }
 
