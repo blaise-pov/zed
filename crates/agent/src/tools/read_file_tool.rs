@@ -278,6 +278,13 @@ impl AgentTool for ReadFileTool {
 
             let canonical_roots = canonicalize_worktree_roots(&project, &fs, cx).await;
             let task_worktree = cx.update(|cx| event_stream.task_worktree(cx));
+            // Profile-level exceptions to the `private_files` mask, compiled once
+            // per call. An invalid glob leaves the mask fully enforced.
+            let private_files_exceptions = cx.update(|cx| {
+                event_stream
+                    .profile_settings(cx)
+                    .and_then(|profile| profile.private_files_exceptions_matcher())
+            });
 
             let (project_path, symlink_canonical_target) =
                 project.read_with(cx, |project, cx| {
@@ -310,7 +317,14 @@ impl AgentTool for ReadFileTool {
                     );
                 }
 
-                if global_settings.is_path_private(&project_path.path) {
+                let private_exempt = private_files_exceptions.as_ref().is_some_and(|matcher| {
+                    project_path
+                        .path
+                        .ancestors()
+                        .any(|ancestor| matcher.is_match(ancestor))
+                });
+
+                if !private_exempt && global_settings.is_path_private(&project_path.path) {
                     anyhow::bail!(
                         "Cannot read file because its path matches the global `private_files` setting: {}",
                         input.path
@@ -325,7 +339,7 @@ impl AgentTool for ReadFileTool {
                     );
                 }
 
-                if worktree_settings.is_path_private(&project_path.path) {
+                if !private_exempt && worktree_settings.is_path_private(&project_path.path) {
                     anyhow::bail!(
                         "Cannot read file because its path matches the worktree `private_files` setting: {}",
                         input.path
@@ -2300,5 +2314,128 @@ mod test {
             _ => panic!("expected text output"),
         };
         assert!(content_str.contains("host content"));
+    }
+
+    fn insert_profile_with_private_exceptions(
+        cx: &mut TestAppContext,
+        profile_id: &str,
+        patterns: &[&str],
+    ) {
+        use settings::Settings as _;
+
+        cx.update(|cx| {
+            let mut settings = agent_settings::AgentSettings::get_global(cx).clone();
+            let mut profile = settings
+                .profiles
+                .get(&settings.default_profile.clone())
+                .cloned()
+                .expect("built-in default profile should be present");
+            profile.name = profile_id.into();
+            profile.private_files_exceptions = patterns.iter().map(|p| Arc::from(*p)).collect();
+            settings.profiles.insert(
+                agent_settings::AgentProfileId(profile_id.into()),
+                profile,
+            );
+            agent_settings::AgentSettings::override_global(settings, cx);
+        });
+    }
+
+    #[gpui::test]
+    async fn test_read_file_profile_private_files_exceptions(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/project_root"),
+            json!({
+                ".mysecrets": "SECRET_KEY=abc123",
+                "subdir": {
+                    "data.mysensitive": "sensitive data"
+                }
+            }),
+        )
+        .await;
+
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.project.worktree.private_files = Some(
+                        vec![
+                            "**/.mysecrets".to_string(),
+                            "**/*.mysensitive".to_string(),
+                        ]
+                        .into(),
+                    );
+                });
+            });
+        });
+
+        let project = Project::test(fs.clone(), [path!("/project_root").as_ref()], cx).await;
+        let action_log = cx.new(|_| ActionLog::new(project.clone()));
+        let tool = Arc::new(ReadFileTool::new(project, action_log, true));
+
+        insert_profile_with_private_exceptions(cx, "secrets_auditor", &["**/*.mysensitive"]);
+        let exempt_profile_id = agent_settings::AgentProfileId("secrets_auditor".into());
+
+        // Exception-matching path is allowed under the profile.
+        let result = cx
+            .update(|cx| {
+                let input = ReadFileToolInput {
+                    path: "project_root/subdir/data.mysensitive".to_string(),
+                    start_line: None,
+                    end_line: None,
+                };
+                tool.clone().run(
+                    ToolInput::resolved(input),
+                    ToolCallEventStream::test_with_profile(exempt_profile_id.clone()).0,
+                    cx,
+                )
+            })
+            .await;
+        if let Err(err) = result {
+            panic!(
+                "exception-matching private file should be readable: {}",
+                error_text(err)
+            );
+        }
+
+        // Non-matching private path stays denied under the same profile.
+        let result = cx
+            .update(|cx| {
+                let input = ReadFileToolInput {
+                    path: "project_root/.mysecrets".to_string(),
+                    start_line: None,
+                    end_line: None,
+                };
+                tool.clone().run(
+                    ToolInput::resolved(input),
+                    ToolCallEventStream::test_with_profile(exempt_profile_id.clone()).0,
+                    cx,
+                )
+            })
+            .await;
+        let err = error_text(result.unwrap_err());
+        assert!(
+            err.contains("private_files"),
+            "non-matching private file should stay denied: {err}"
+        );
+
+        // Sessions without the exception profile stay denied.
+        let result = cx
+            .update(|cx| {
+                let input = ReadFileToolInput {
+                    path: "project_root/subdir/data.mysensitive".to_string(),
+                    start_line: None,
+                    end_line: None,
+                };
+                tool.clone()
+                    .run(ToolInput::resolved(input), ToolCallEventStream::test().0, cx)
+            })
+            .await;
+        let err = error_text(result.unwrap_err());
+        assert!(
+            err.contains("private_files"),
+            "sessions without the exception profile should stay denied: {err}"
+        );
     }
 }

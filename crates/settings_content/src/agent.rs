@@ -997,6 +997,12 @@ pub struct AgentProfileContent {
     /// - `.`: escape inheritance; use the project root or autodetected directory.
     /// - Any other string: use this directory path.
     pub working_dir: Option<Arc<str>>,
+    /// Glob patterns that exempt paths from the `private_files` denial for
+    /// sessions running under this profile. Global and worktree `private_files`
+    /// stay enforced for every other profile. Bulk search tools such as `grep`
+    /// keep masking private files regardless of these exceptions.
+    #[serde(default)]
+    pub private_files_exceptions: Vec<Arc<str>>,
 }
 
 #[with_fallible_options]

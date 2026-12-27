@@ -780,6 +780,7 @@ fn insert_profile(
             task_worktree_language_servers: None,
             task_worktree_repo: None,
             working_dir: None,
+            private_files_exceptions: Vec::new(),
         },
     );
     agent_settings::AgentSettings::override_global(settings, cx);
@@ -820,6 +821,7 @@ fn insert_profile_with_delegation(
             task_worktree_language_servers: None,
             task_worktree_repo: None,
             working_dir: None,
+            private_files_exceptions: Vec::new(),
         },
     );
     agent_settings::AgentSettings::override_global(settings, cx);
@@ -852,6 +854,7 @@ fn insert_profile_with_isolation(
             task_worktree_language_servers: None,
             task_worktree_repo: None,
             working_dir: None,
+            private_files_exceptions: Vec::new(),
         },
     );
     agent_settings::AgentSettings::override_global(settings, cx);
@@ -907,6 +910,7 @@ fn insert_profile_with_write_scopes(cx: &mut App, profile_id: &str, scopes: &[&s
             task_worktree_language_servers: None,
             task_worktree_repo: None,
             working_dir: None,
+            private_files_exceptions: Vec::new(),
         },
     );
     agent_settings::AgentSettings::override_global(settings, cx);
@@ -9471,6 +9475,188 @@ async fn test_spawn_agent_updates_task_metadata_and_status_lifecycle(cx: &mut Te
 }
 
 #[gpui::test]
+async fn test_spawn_agent_blocked_report_sets_blocked_status(cx: &mut TestAppContext) {
+    init_test(cx);
+    crate::task_worktree::reset_registry_for_tests();
+
+    let task_id = "TASK-REPORT-BLOCKED";
+    let output = "Stopped before editing.\n\n```yaml\nstatus:   blocked\nsummary:  Missing API token\nblockers: [ESCALATE: need token]\ndetail:   none\n```\n";
+    let environment = Rc::new(
+        FakeThreadEnvironment::default()
+            .with_task_id(task_id)
+            .with_subagent(FakeSubagentHandle::new(
+                acp::SessionId::new("subagent-report-blocked"),
+                Task::ready(output.to_string()).shared(),
+                None,
+            )),
+    );
+    #[allow(clippy::arc_with_non_send_sync)]
+    let tool = Arc::new(SpawnAgentTool::new(environment.clone()));
+    let (event_stream, _rx) = ToolCallEventStream::test();
+
+    let result = cx
+        .update(|cx| {
+            tool.run(
+                ToolInput::resolved(SpawnAgentToolInput {
+                    label: "blocked report".to_string(),
+                    message: "work that gets blocked".to_string(),
+                    task_id: Some(task_id.to_string()),
+                    ..Default::default()
+                }),
+                event_stream,
+                cx,
+            )
+        })
+        .await;
+
+    assert!(matches!(result, Ok(SpawnAgentToolOutput::Success { .. })));
+    assert_eq!(
+        environment.task_status_transitions(),
+        vec![
+            (task_id.to_string(), crate::AgentTaskStatus::Running),
+            (task_id.to_string(), crate::AgentTaskStatus::Blocked),
+        ]
+    );
+}
+
+#[gpui::test]
+async fn test_spawn_agent_done_report_sets_completed_status(cx: &mut TestAppContext) {
+    init_test(cx);
+    crate::task_worktree::reset_registry_for_tests();
+
+    let task_id = "TASK-REPORT-DONE";
+    let output = "Work finished.\n\n```yaml\nstatus:   done\nsummary:  Implemented the fix\nblockers: none\ndetail:   branch agent-task/TASK-REPORT-DONE\n```\n";
+    let environment = Rc::new(
+        FakeThreadEnvironment::default()
+            .with_task_id(task_id)
+            .with_subagent(FakeSubagentHandle::new(
+                acp::SessionId::new("subagent-report-done"),
+                Task::ready(output.to_string()).shared(),
+                None,
+            )),
+    );
+    #[allow(clippy::arc_with_non_send_sync)]
+    let tool = Arc::new(SpawnAgentTool::new(environment.clone()));
+    let (event_stream, _rx) = ToolCallEventStream::test();
+
+    let result = cx
+        .update(|cx| {
+            tool.run(
+                ToolInput::resolved(SpawnAgentToolInput {
+                    label: "done report".to_string(),
+                    message: "work that completes".to_string(),
+                    task_id: Some(task_id.to_string()),
+                    ..Default::default()
+                }),
+                event_stream,
+                cx,
+            )
+        })
+        .await;
+
+    assert!(matches!(result, Ok(SpawnAgentToolOutput::Success { .. })));
+    assert_eq!(
+        environment.task_status_transitions(),
+        vec![
+            (task_id.to_string(), crate::AgentTaskStatus::Running),
+            (task_id.to_string(), crate::AgentTaskStatus::Completed),
+        ]
+    );
+}
+
+#[gpui::test]
+async fn test_spawn_agent_zero_diff_without_done_report_sets_blocked(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx);
+    crate::task_worktree::reset_registry_for_tests();
+    let Some(git_binary) = crate::task_worktree::system_git_binary() else {
+        return;
+    };
+    cx.executor().allow_parking();
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().to_path_buf();
+    for args in [
+        vec!["init"],
+        vec!["config", "user.email", "test@test.com"],
+        vec!["config", "user.name", "Test"],
+    ] {
+        util::command::new_command(&git_binary)
+            .args(args)
+            .current_dir(&path)
+            .output()
+            .await
+            .unwrap();
+    }
+    std::fs::write(path.join("file.txt"), "line 1\n").unwrap();
+    for args in [vec!["add", "."], vec!["commit", "-m", "initial"]] {
+        util::command::new_command(&git_binary)
+            .args(args)
+            .current_dir(&path)
+            .output()
+            .await
+            .unwrap();
+    }
+    let base_sha_output = util::command::new_command(&git_binary)
+        .args(["rev-parse", "HEAD"])
+        .current_dir(&path)
+        .output()
+        .await
+        .unwrap();
+    let base_sha = String::from_utf8_lossy(&base_sha_output.stdout)
+        .trim()
+        .to_string();
+
+    let task_id = "TASK-ZERO-DIFF";
+    crate::task_worktree::register_task_worktree_policy(
+        &AgentTaskId::from(task_id),
+        path.clone(),
+        None,
+        None,
+        Some(base_sha),
+        None,
+    );
+
+    let environment = Rc::new(
+        FakeThreadEnvironment::default()
+            .with_task_id(task_id)
+            .with_subagent(FakeSubagentHandle::new(
+                acp::SessionId::new("subagent-zero-diff"),
+                Task::ready("Finished without changing any files.".to_string()).shared(),
+                None,
+            )),
+    );
+    #[allow(clippy::arc_with_non_send_sync)]
+    let tool = Arc::new(SpawnAgentTool::new(environment.clone()));
+    let (event_stream, _rx) = ToolCallEventStream::test();
+
+    let result = cx
+        .update(|cx| {
+            tool.run(
+                ToolInput::resolved(SpawnAgentToolInput {
+                    label: "zero diff".to_string(),
+                    message: "do nothing".to_string(),
+                    task_id: Some(task_id.to_string()),
+                    ..Default::default()
+                }),
+                event_stream,
+                cx,
+            )
+        })
+        .await;
+
+    assert!(matches!(result, Ok(SpawnAgentToolOutput::Success { .. })));
+    assert_eq!(
+        environment.task_status_transitions(),
+        vec![
+            (task_id.to_string(), crate::AgentTaskStatus::Running),
+            (task_id.to_string(), crate::AgentTaskStatus::Blocked),
+        ]
+    );
+}
+
+#[gpui::test]
 async fn test_spawn_agent_turn_recording_and_metrics(cx: &mut TestAppContext) {
     init_test(cx);
 
@@ -15759,6 +15945,7 @@ async fn test_profile_write_scopes_allowed_and_denied(cx: &mut TestAppContext) {
         task_worktree_language_servers: None,
         task_worktree_repo: None,
         working_dir: None,
+        private_files_exceptions: Vec::new(),
     };
 
     // Path inside backend/** write_scope is allowed

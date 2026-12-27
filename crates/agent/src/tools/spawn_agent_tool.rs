@@ -1778,6 +1778,7 @@ impl AgentTool for SpawnAgentTool {
                 ));
             }
 
+            let mut changed_files_for_status: Option<u64> = None;
             if let Some(ref task_id) = task_id {
                 let branch_str = isolation_details.as_ref().map(|d| d.branch.as_str());
                 let commit_sha_str = isolation_details.as_ref().and_then(|d| d.head_sha.as_deref());
@@ -1796,9 +1797,9 @@ impl AgentTool for SpawnAgentTool {
                     if let (Some(base_sha), Some(worktree_path)) = (base_sha, worktree_path) {
                         let timer = maybe_timer(cx.background_executor(), step_timeouts.diff).fuse();
                         futures::pin_mut!(timer);
-                        let diff_fut = compute_turn_diff(&base_sha, &worktree_path).fuse();
+                        let diff_fut = measure_turn_diff(&base_sha, &worktree_path).fuse();
                         futures::pin_mut!(diff_fut);
-                        futures::select_biased! {
+                        let measured = futures::select_biased! {
                             _ = event_stream.cancelled_by_user().fuse() => {
                                 drop(session_guard);
                                 return Err(cancelled_error(
@@ -1809,15 +1810,21 @@ impl AgentTool for SpawnAgentTool {
                                     isolation_details,
                                 ));
                             }
-                            diff = diff_fut => diff,
+                            measured = diff_fut => measured,
                             _ = timer => {
                                 log::warn!(
-                                    "compute_turn_diff timed out after {}s for task {task_id}",
+                                    "measure_turn_diff timed out after {}s for task {task_id}",
                                     step_timeouts.diff.as_secs()
                                 );
                                 None
                             }
-                        }
+                        };
+                        changed_files_for_status = measured.as_ref().map(|shortstat| {
+                            shortstat
+                                .as_ref()
+                                .map_or(0, |stats| stats.files_changed)
+                        });
+                        measured.flatten()
                     } else {
                         None
                     }
@@ -1880,14 +1887,34 @@ impl AgentTool for SpawnAgentTool {
                     ));
                 }
                 if let Some(ref task_id) = task_id {
-                    let status_fut = self.environment.set_task_status_registered(
-                        task_id,
-                        crate::AgentTaskStatus::Completed,
-                        &mut cx,
-                    );
+                    let parsed_report = send_result
+                        .as_ref()
+                        .ok()
+                        .map(|output| report::parse_last_report(output))
+                        .unwrap_or(report::ParseOutcome::Absent);
+                    if let report::ParseOutcome::Parsed(parsed) = &parsed_report {
+                        log::info!(
+                            "subagent task {task_id} final report: {}",
+                            parsed.describe()
+                        );
+                    }
+                    let (target_status, reason) =
+                        report::decide(&parsed_report, changed_files_for_status);
+                    let status = match target_status {
+                        report::TargetStatus::Completed => crate::AgentTaskStatus::Completed,
+                        report::TargetStatus::Blocked => crate::AgentTaskStatus::Blocked,
+                        report::TargetStatus::Failed => crate::AgentTaskStatus::Failed,
+                    };
+                    if let Some(reason) = &reason {
+                        log::warn!("task {task_id} set to {}: {reason}", status.as_str());
+                    }
+                    let status_label = status.as_str().to_string();
+                    let status_fut =
+                        self.environment
+                            .set_task_status_registered(task_id, status, &mut cx);
                     match timeout_step(
                         Some(task_id),
-                        "status_completed",
+                        "status_final",
                         step_timeouts.task_graph,
                         &cx,
                         status_fut,
@@ -1902,19 +1929,19 @@ impl AgentTool for SpawnAgentTool {
                         }
                         StepOutcome::Err(error) => {
                             log::warn!(
-                                "failed to set task {task_id} status to completed in task graph service: {error:#}"
+                                "failed to set task {task_id} status to {status_label} in task graph service: {error:#}"
                             );
                         }
                         StepOutcome::Timeout => {
                             log::warn!(
-                                "status_completed timed out after {}s for task {task_id}",
+                                "status_final timed out after {}s for task {task_id}",
                                 step_timeouts.task_graph.as_secs()
                             );
                         }
                     }
                 }
             } else if let Some(ref task_id) = task_id {
-                log_lifecycle_step(Some(task_id), "status_completed", 0, "skipped");
+                log_lifecycle_step(Some(task_id), "status_final", 0, "skipped");
             }
             drop(session_guard);
 
@@ -2249,10 +2276,16 @@ pub(crate) fn parse_git_shortstat(output: &str) -> Option<AgentDiffShortstat> {
     None
 }
 
-async fn compute_turn_diff(
+/// Measure the diff between `base_sha` and the worktree state.
+///
+/// The outer `Option` is `None` when the diff could not be measured (missing
+/// git binary, bad revision, failed command). `Some(None)` means the worktree
+/// matches `base_sha` exactly, so zero files changed. `Some(Some(shortstat))`
+/// carries the measured shortstat.
+async fn measure_turn_diff(
     base_sha: &str,
     worktree_path: &std::path::Path,
-) -> Option<AgentDiffShortstat> {
+) -> Option<Option<AgentDiffShortstat>> {
     let git_binary = crate::task_worktree::system_git_binary()?;
     let mut command = util::command::new_command(git_binary);
     command.args(["diff", "--shortstat", base_sha]);
@@ -2262,13 +2295,351 @@ async fn compute_turn_diff(
         return None;
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
-    parse_git_shortstat(&stdout)
+    Some(parse_git_shortstat(&stdout))
+}
+
+/// Parser for the final YAML report block that subagents emit on completion.
+///
+/// The runtime gates the task graph status on this report, so a subagent that
+/// reports `blocked`, `failed`, or an `ESCALATE` blocker must not be recorded
+/// as completed. Parsing is best-effort: malformed input keeps the previous
+/// behavior (completed) and logs a warning. A `yaml` block nested inside a
+/// wider fenced or quoted code block is indistinguishable from the report.
+mod report {
+    /// Final report emitted by a subagent: the last YAML block in its output.
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
+    pub(super) struct SubagentReport {
+        pub(super) status: Option<String>,
+        pub(super) summary: Option<String>,
+        pub(super) blockers: Option<String>,
+        pub(super) detail: Option<String>,
+    }
+
+    /// Result of looking for a report in a subagent's final message.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(super) enum ParseOutcome {
+        /// A report block was found and parsed.
+        Parsed(SubagentReport),
+        /// No report block was present in the output.
+        Absent,
+        /// A report-like block was present but could not be parsed.
+        Malformed,
+    }
+
+    /// Task status selected from the report and the measured diff.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum TargetStatus {
+        Completed,
+        Blocked,
+        Failed,
+    }
+
+    impl SubagentReport {
+        fn blockers_escalate(&self) -> bool {
+            self.blockers
+                .as_deref()
+                .map(|blockers| {
+                    blockers
+                        .trim()
+                        .trim_start_matches('[')
+                        .trim()
+                        .to_ascii_uppercase()
+                        .starts_with("ESCALATE")
+                })
+                .unwrap_or(false)
+        }
+
+        pub(super) fn describe(&self) -> String {
+            format!(
+                "status={} summary={} blockers={} detail={}",
+                self.status.as_deref().unwrap_or("missing"),
+                self.summary.as_deref().unwrap_or("none"),
+                self.blockers.as_deref().unwrap_or("none"),
+                self.detail.as_deref().unwrap_or("none"),
+            )
+        }
+    }
+
+    /// Extract the last YAML report block matching the documented protocol.
+    pub(super) fn parse_last_report(output: &str) -> ParseOutcome {
+        let blocks = fenced_yaml_blocks(output);
+        let Some(last_block) = blocks.last() else {
+            return match parse_block(output) {
+                Some(report) => ParseOutcome::Parsed(report),
+                None => ParseOutcome::Absent,
+            };
+        };
+        match parse_block(last_block) {
+            Some(report) => ParseOutcome::Parsed(report),
+            None => {
+                log::warn!("subagent report block is malformed; keeping task status unchanged");
+                ParseOutcome::Malformed
+            }
+        }
+    }
+
+    /// Choose the task status from the parsed report and the measured diff.
+    ///
+    /// The second element is a human-readable reason for blocked/failed
+    /// transitions, so the runtime can log why the task did not complete.
+    pub(super) fn decide(
+        outcome: &ParseOutcome,
+        changed_files: Option<u64>,
+    ) -> (TargetStatus, Option<String>) {
+        const ZERO_CHANGES_REASON: &str = "no changes and no explicit done report";
+        match outcome {
+            ParseOutcome::Malformed => (TargetStatus::Completed, None),
+            ParseOutcome::Parsed(report) => {
+                if report.blockers_escalate() {
+                    (
+                        TargetStatus::Blocked,
+                        Some(format!(
+                            "subagent reported an ESCALATE blocker: {}",
+                            report.blockers.as_deref().unwrap_or_default()
+                        )),
+                    )
+                } else {
+                    match report.status.as_deref() {
+                        Some("blocked") => (
+                            TargetStatus::Blocked,
+                            Some(format!("subagent report blocked ({})", report.describe())),
+                        ),
+                        Some("failed") => (
+                            TargetStatus::Failed,
+                            Some(format!("subagent report failed ({})", report.describe())),
+                        ),
+                        Some("done") | Some("done-unverified") => {
+                            (TargetStatus::Completed, None)
+                        }
+                        _ => decide_on_changes(changed_files, ZERO_CHANGES_REASON),
+                    }
+                }
+            }
+            ParseOutcome::Absent => decide_on_changes(changed_files, ZERO_CHANGES_REASON),
+        }
+    }
+
+    fn decide_on_changes(
+        changed_files: Option<u64>,
+        reason: &str,
+    ) -> (TargetStatus, Option<String>) {
+        if changed_files == Some(0) {
+            (TargetStatus::Blocked, Some(reason.to_string()))
+        } else {
+            (TargetStatus::Completed, None)
+        }
+    }
+
+    /// Collect the contents of fenced ```` ```yaml ````/```` ```yml ```` blocks.
+    fn fenced_yaml_blocks(output: &str) -> Vec<String> {
+        let mut blocks = Vec::new();
+        let mut current: Option<String> = None;
+        for line in output.lines() {
+            let trimmed = line.trim_start();
+            if let Some(fence) = trimmed.strip_prefix("```") {
+                match current.take() {
+                    Some(block) => blocks.push(block),
+                    None => {
+                        let info = fence.trim();
+                        if info.eq_ignore_ascii_case("yaml") || info.eq_ignore_ascii_case("yml") {
+                            current = Some(String::new());
+                        }
+                    }
+                }
+            } else if let Some(block) = current.as_mut() {
+                block.push_str(line);
+                block.push('\n');
+            }
+        }
+        if let Some(block) = current {
+            blocks.push(block);
+        }
+        blocks
+    }
+
+    /// Parse `key: value` lines of a report block. Returns `None` when no
+    /// non-empty `status` field is present.
+    fn parse_block(block: &str) -> Option<SubagentReport> {
+        let mut report = SubagentReport::default();
+        for line in block.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some((key, value)) = line.split_once(':') else {
+                continue;
+            };
+            let value = unquote(value.trim());
+            if value.is_empty() {
+                continue;
+            }
+            match key.trim().to_ascii_lowercase().as_str() {
+                "status" => {
+                    let status = value
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or_default()
+                        .to_ascii_lowercase();
+                    if !status.is_empty() {
+                        report.status = Some(status);
+                    }
+                }
+                "summary" => report.summary = Some(value.to_string()),
+                "blockers" => report.blockers = Some(value.to_string()),
+                "detail" => report.detail = Some(value.to_string()),
+                _ => {}
+            }
+        }
+        report.status.as_ref()?;
+        Some(report)
+    }
+
+    fn unquote(value: &str) -> &str {
+        for quote in ['"', '\''] {
+            if value.len() >= 2 && value.starts_with(quote) && value.ends_with(quote) {
+                return &value[1..value.len() - 1];
+            }
+        }
+        value
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn parse_report(output: &str) -> report::SubagentReport {
+        match report::parse_last_report(output) {
+            report::ParseOutcome::Parsed(parsed) => parsed,
+            other => panic!("expected parsed report, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn report_parses_done_status() {
+        let output = "Finished the task.\n\n```yaml\nstatus:   done\nsummary:  Implemented parser\nblockers: none\ndetail:   branch agent-task/TASK-1\n```\n";
+        let outcome = report::parse_last_report(output);
+        let report::ParseOutcome::Parsed(parsed) = &outcome else {
+            panic!("expected parsed report, got {outcome:?}");
+        };
+        assert_eq!(parsed.status.as_deref(), Some("done"));
+        assert_eq!(parsed.summary.as_deref(), Some("Implemented parser"));
+        assert_eq!(parsed.blockers.as_deref(), Some("none"));
+        assert_eq!(parsed.detail.as_deref(), Some("branch agent-task/TASK-1"));
+
+        let (status, reason) = report::decide(&outcome, Some(0));
+        assert_eq!(status, report::TargetStatus::Completed);
+        assert_eq!(reason, None);
+    }
+
+    #[test]
+    fn report_parses_done_unverified_status() {
+        let output = "```yaml\nstatus: done-unverified\nsummary: Gate skipped\nblockers: none\ndetail: none\n```";
+        let outcome = report::parse_last_report(output);
+        let (status, reason) = report::decide(&outcome, Some(2));
+        assert_eq!(status, report::TargetStatus::Completed);
+        assert_eq!(reason, None);
+    }
+
+    #[test]
+    fn report_parses_blocked_status() {
+        let output = "```yaml\nstatus: blocked\nsummary: Missing token\nblockers: need API token\ndetail: none\n```";
+        let outcome = report::parse_last_report(output);
+        assert_eq!(
+            parse_report(output).status.as_deref(),
+            Some("blocked")
+        );
+        let (status, reason) = report::decide(&outcome, Some(4));
+        assert_eq!(status, report::TargetStatus::Blocked);
+        assert!(reason.is_some_and(|reason| reason.contains("blocked")));
+    }
+
+    #[test]
+    fn report_parses_failed_status() {
+        let output = "```yaml\nstatus: failed\nsummary: Build broken\nblockers: compile error\ndetail: none\n```";
+        let outcome = report::parse_last_report(output);
+        assert_eq!(parse_report(output).status.as_deref(), Some("failed"));
+        let (status, reason) = report::decide(&outcome, Some(1));
+        assert_eq!(status, report::TargetStatus::Failed);
+        assert!(reason.is_some_and(|reason| reason.contains("failed")));
+    }
+
+    #[test]
+    fn report_escalate_blocker_sets_blocked() {
+        let output = "```yaml\nstatus: done\nsummary: Need decision\nblockers: [ESCALATE: choose schema]\ndetail: none\n```";
+        let outcome = report::parse_last_report(output);
+        let (status, reason) = report::decide(&outcome, Some(1));
+        assert_eq!(status, report::TargetStatus::Blocked);
+        assert!(reason.is_some_and(|reason| reason.contains("ESCALATE")));
+    }
+
+    #[test]
+    fn report_missing_is_absent() {
+        let output = "Subagent finished without a report block.";
+        assert_eq!(
+            report::parse_last_report(output),
+            report::ParseOutcome::Absent
+        );
+        let outcome = report::ParseOutcome::Absent;
+        // Unknown or non-zero diff keeps the previous behavior.
+        let (status, reason) = report::decide(&outcome, Some(3));
+        assert_eq!(status, report::TargetStatus::Completed);
+        assert_eq!(reason, None);
+        let (status, reason) = report::decide(&outcome, None);
+        assert_eq!(status, report::TargetStatus::Completed);
+        assert_eq!(reason, None);
+        // Zero changed files without an explicit done report is blocked.
+        let (status, reason) = report::decide(&outcome, Some(0));
+        assert_eq!(status, report::TargetStatus::Blocked);
+        assert_eq!(
+            reason.as_deref(),
+            Some("no changes and no explicit done report")
+        );
+    }
+
+    #[test]
+    fn report_malformed_fails_open() {
+        let output = "```yaml\nsummary: only a summary\nblockers: none\n```";
+        assert_eq!(
+            report::parse_last_report(output),
+            report::ParseOutcome::Malformed
+        );
+        let outcome = report::ParseOutcome::Malformed;
+        let (status, reason) = report::decide(&outcome, Some(0));
+        assert_eq!(status, report::TargetStatus::Completed);
+        assert_eq!(reason, None);
+    }
+
+    #[test]
+    fn report_uses_last_yaml_block() {
+        let output = "```yaml\nstatus: done\nsummary: first\nblockers: none\ndetail: none\n```\n\n```yaml\nstatus: blocked\nsummary: second\nblockers: waiting\ndetail: none\n```";
+        let outcome = report::parse_last_report(output);
+        let (status, _) = report::decide(&outcome, Some(1));
+        assert_eq!(status, report::TargetStatus::Blocked);
+    }
+
+    #[test]
+    fn report_final_block_without_status_is_malformed() {
+        let output = "```yaml\nstatus: done\nsummary: first\nblockers: none\ndetail: none\n```\n\n```yaml\nsummary: final block without status\nblockers: none\n```";
+        assert_eq!(
+            report::parse_last_report(output),
+            report::ParseOutcome::Malformed
+        );
+        // A malformed final block fails open instead of reusing an earlier report.
+        let outcome = report::parse_last_report(output);
+        let (status, reason) = report::decide(&outcome, Some(0));
+        assert_eq!(status, report::TargetStatus::Completed);
+        assert_eq!(reason, None);
+    }
+
+    #[test]
+    fn report_parses_unfenced_block() {
+        let output = "done\nstatus: done\nsummary: done work\nblockers: none\ndetail: none";
+        let parsed = parse_report(output);
+        assert_eq!(parsed.status.as_deref(), Some("done"));
+        assert_eq!(parsed.summary.as_deref(), Some("done work"));
+    }
 
     #[test]
     fn session_ids_preserve_legacy_tool_json() -> Result<(), serde_json::Error> {
@@ -2388,6 +2759,7 @@ mod tests {
             task_worktree_language_servers: None,
             task_worktree_repo: None,
             working_dir: None,
+            private_files_exceptions: Vec::new(),
         }
     }
 
@@ -2546,7 +2918,7 @@ Strict Constraints:
     }
 
     #[gpui::test]
-    async fn test_compute_turn_diff_real_git(cx: &mut gpui::TestAppContext) {
+    async fn test_measure_turn_diff_real_git(cx: &mut gpui::TestAppContext) {
         cx.executor().allow_parking();
         let Some(git_binary) = crate::task_worktree::system_git_binary() else {
             return;
@@ -2599,8 +2971,8 @@ Strict Constraints:
             .trim()
             .to_string();
 
-        let diff_none = compute_turn_diff(&base_sha, path).await;
-        assert_eq!(diff_none, None);
+        let diff_clean = measure_turn_diff(&base_sha, path).await;
+        assert_eq!(diff_clean, Some(None));
 
         std::fs::write(path.join("file1.txt"), "hello\nworld\nagain\n").unwrap();
         std::fs::write(path.join("file2.txt"), "new file\n").unwrap();
@@ -2617,20 +2989,21 @@ Strict Constraints:
             .await
             .unwrap();
 
-        let diff_some = compute_turn_diff(&base_sha, path).await;
+        let diff_some = measure_turn_diff(&base_sha, path).await;
         assert_eq!(
             diff_some,
-            Some(AgentDiffShortstat {
+            Some(Some(AgentDiffShortstat {
                 files_changed: 2,
                 insertions: 3,
                 deletions: 0,
-            })
+            }))
         );
 
-        let bad_sha = compute_turn_diff("nonexistent_sha", path).await;
+        let bad_sha = measure_turn_diff("nonexistent_sha", path).await;
         assert_eq!(bad_sha, None);
 
-        let bad_path = compute_turn_diff(&base_sha, std::path::Path::new("/nonexistent")).await;
+        let bad_path =
+            measure_turn_diff(&base_sha, std::path::Path::new("/nonexistent")).await;
         assert_eq!(bad_path, None);
     }
 

@@ -42,6 +42,65 @@ pub(crate) fn system_git_binary() -> Option<PathBuf> {
     CACHED_GIT.get_or_init(|| which::which("git").ok()).clone()
 }
 
+/// Lexically normalizes `path` under `path_style`, preserving case. Used for
+/// repository identity comparisons, which must not depend on separator style.
+fn identity_path(path: &Path, path_style: PathStyle) -> PathBuf {
+    path_style.normalize_lexically(path)
+}
+
+/// Compares two paths for repository identity. Windows paths compare
+/// case-insensitively because the file system is not case-sensitive there.
+fn identity_paths_match(a: &Path, b: &Path, path_style: PathStyle) -> bool {
+    let a = identity_path(a, path_style);
+    let b = identity_path(b, path_style);
+    if path_style.is_windows() {
+        a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+    } else {
+        a == b
+    }
+}
+
+/// True when `path` is `prefix` or lies below it, comparing case-insensitively
+/// on Windows.
+fn identity_path_starts_with(path: &Path, prefix: &Path, path_style: PathStyle) -> bool {
+    let path = identity_path(path, path_style);
+    let prefix = identity_path(prefix, path_style);
+    if path_style.is_windows() {
+        let path = PathBuf::from(path.to_string_lossy().to_lowercase());
+        let prefix = PathBuf::from(prefix.to_string_lossy().to_lowercase());
+        path_style.starts_with(&path, &prefix)
+    } else {
+        path_style.starts_with(&path, &prefix)
+    }
+}
+
+/// Returns the canonical root of the Git repository a snapshot describes: the
+/// main checkout for a linked worktree, otherwise its own work directory. Two
+/// `Repository` entities that represent the same Git repository share this
+/// root even though each registered worktree owns a distinct entity.
+fn repository_root_path(
+    main_worktree_abs_path: Option<&Path>,
+    work_directory_abs_path: &Path,
+    path_style: PathStyle,
+) -> PathBuf {
+    identity_path(
+        main_worktree_abs_path.unwrap_or(work_directory_abs_path),
+        path_style,
+    )
+}
+
+/// Returns the canonical root of the Git repository that `repository`
+/// represents. Prefer this over `Entity` equality when comparing repositories:
+/// every registered worktree owns a distinct `Repository` entity.
+fn canonical_repository_root(repository: &Entity<Repository>, cx: &App) -> PathBuf {
+    let snapshot = repository.read(cx).snapshot();
+    repository_root_path(
+        snapshot.main_worktree_abs_path(),
+        snapshot.work_directory_abs_path.as_ref(),
+        snapshot.path_style,
+    )
+}
+
 /// Resolves the repository that owns `path`. A repository matches when `path`
 /// starts with its work directory; the deepest match wins, so nested
 /// repositories resolve to the innermost one. Returns `None` when no
@@ -56,9 +115,14 @@ pub(crate) fn repository_for_path(
         .values()
         .filter_map(|repository| {
             let snapshot = repository.read(cx).snapshot();
+            let path_style = snapshot.path_style;
             let work_directory = snapshot.work_directory_abs_path.as_ref();
-            path.starts_with(work_directory)
-                .then(|| (work_directory.components().count(), repository.clone()))
+            identity_path_starts_with(path, work_directory, path_style).then(|| {
+                (
+                    identity_path(work_directory, path_style).components().count(),
+                    repository.clone(),
+                )
+            })
         })
         .max_by_key(|(depth, _)| *depth)
         .map(|(_, repository)| repository)
@@ -88,7 +152,8 @@ pub(crate) fn repository_for_worktree_path(
         let base =
             worktrees_directory_for_repo(anchor_path, &worktree_setting, snapshot.path_style)
                 .ok()?;
-        path.starts_with(&base).then(|| repository.clone())
+        identity_path_starts_with(path, &base, snapshot.path_style)
+            .then(|| repository.clone())
     })
 }
 
@@ -252,25 +317,36 @@ pub(crate) fn anchor_repo_to_goal(
     let Some(established) = goal_anchor_repository(project, goal_id, cx) else {
         return Ok(repo);
     };
-    let established_root = established
-        .read(cx)
-        .snapshot()
-        .work_directory_abs_path
-        .as_ref()
-        .to_path_buf();
+    let (established_root, path_style) = {
+        let snapshot = established.read(cx).snapshot();
+        (
+            repository_root_path(
+                snapshot.main_worktree_abs_path(),
+                snapshot.work_directory_abs_path.as_ref(),
+                snapshot.path_style,
+            ),
+            snapshot.path_style,
+        )
+    };
 
     match repo {
         Some(repo) => {
-            let candidate = repository_for_path(project, &repo, cx);
-            match candidate {
-                Some(candidate) if candidate.entity_id() == established.entity_id() => {
-                    Ok(Some(repo))
-                }
-                _ => anyhow::bail!(
+            let candidate_matches =
+                repository_for_path(project, &repo, cx).is_some_and(|candidate| {
+                    identity_paths_match(
+                        &canonical_repository_root(&candidate, cx),
+                        &established_root,
+                        path_style,
+                    )
+                });
+            if candidate_matches {
+                Ok(Some(repo))
+            } else {
+                anyhow::bail!(
                     "repo '{}' is not the repository already established for goal '{}'; tasks in one goal must share a repository",
                     repo.display(),
                     goal_id
-                ),
+                )
             }
         }
         None => Ok(Some(established_root)),
@@ -732,7 +808,7 @@ pub fn ensure_task_worktree_with_options(
         let find_task = project.update(cx, |project, cx| {
             project.find_or_create_worktree(&worktree_path, false, cx)
         });
-        let (worktree_entity, _) = match find_task.await {
+        let (worktree_entity, _relative_path) = match find_task.await {
             Ok(res) => res,
             Err(e) => {
                 if !path_exists {
@@ -745,6 +821,30 @@ pub fn ensure_task_worktree_with_options(
                 return Err(e);
             }
         };
+
+        // `find_or_create_worktree` returns an existing open worktree whenever
+        // that worktree contains `worktree_path`, with a non-empty relative
+        // path. Registering that entity would silently bind the task to the
+        // containing worktree, breaking the subagent prompt root, path
+        // resolution, and grep scoping. Fail closed on any root mismatch.
+        let containing_root = cx.update(|cx| worktree_entity.read(cx).abs_path().to_path_buf());
+        if !identity_paths_match(&containing_root, &worktree_path, path_style) {
+            if !path_exists {
+                let remove_task = repository.update(cx, |repository, _| {
+                    repository.remove_worktree(worktree_path.clone(), true)
+                });
+                remove_task.await.log_err();
+            }
+            unregister_task_worktree(&task_id);
+            anyhow::bail!(
+                "git worktree collision: task worktree '{}' is inside the open worktree '{}'; \
+                 no open worktree may contain the task worktree directory. Open the project at the \
+                 repository roots (multi-root project layout) or relocate git.worktree_directory \
+                 so task worktrees are created outside every open worktree",
+                worktree_path.display(),
+                containing_root.display()
+            );
+        }
 
         let worktree_id = cx.update(|cx| worktree_entity.read(cx).id());
         let suppressed = is_task_lsp_suppressed(&task_id);
@@ -5351,7 +5451,23 @@ mod tests {
             .unwrap();
         }
 
-        Project::test(fs.clone(), [path!("/root/proj").as_ref()], cx).await
+        // Open the project at the repository roots (multi-root layout). Opening
+        // it at the umbrella directory would place `../worktrees` inside that
+        // open worktree, which now fails closed as a worktree collision.
+        Project::test(
+            fs.clone(),
+            [
+                path!("/root/proj/repo_a").as_ref(),
+                path!("/root/proj/repo_b").as_ref(),
+                path!("/root/proj/repo_c").as_ref(),
+            ],
+            cx,
+        )
+        .await
+    }
+
+    fn multi_repo_umbrella_path() -> PathBuf {
+        PathBuf::from(path!("/root/proj"))
     }
 
     fn project_root_path(project: &Entity<Project>, cx: &mut TestAppContext) -> PathBuf {
@@ -5372,7 +5488,7 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
         let project = insert_multi_repo_project(&fs, cx).await;
 
-        let root = project_root_path(&project, cx);
+        let root = multi_repo_umbrella_path();
         let mut anchors = Vec::new();
         for repo in ["repo_a", "repo_b", "repo_c"] {
             let hint = root.join(repo);
@@ -5412,7 +5528,7 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
         let project = insert_multi_repo_project(&fs, cx).await;
 
-        let root = project_root_path(&project, cx);
+        let root = multi_repo_umbrella_path();
         let task_a = multi_repo_task("TASK-REPO-A", AgentTaskStatus::Ready);
         let task_b = multi_repo_task("TASK-REPO-B", AgentTaskStatus::Ready);
 
@@ -5467,7 +5583,7 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
         let project = insert_multi_repo_project(&fs, cx).await;
 
-        let root = project_root_path(&project, cx);
+        let root = multi_repo_umbrella_path();
         let terminal_a = multi_repo_task("TASK-SWEEP-A", AgentTaskStatus::Completed);
         let terminal_b = multi_repo_task("TASK-SWEEP-B", AgentTaskStatus::Completed);
         let running_c = multi_repo_task("TASK-SWEEP-C", AgentTaskStatus::Running);
@@ -5638,7 +5754,7 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
         let project = insert_multi_repo_project(&fs, cx).await;
 
-        let root = project_root_path(&project, cx);
+        let root = multi_repo_umbrella_path();
         let repo_a = root.join("repo_a");
         let repo_b = root.join("repo_b");
 
@@ -5683,6 +5799,208 @@ mod tests {
         assert!(
             error.to_string().contains("must share a repository"),
             "unexpected error: {error}"
+        );
+    }
+
+    /// Repository identity must compare canonical repository roots, not
+    /// `Repository` entity ids. A live task worktree owns its own `Repository`
+    /// entity but shares the main checkout root with the repository entity the
+    /// goal was anchored to.
+    #[test]
+    fn test_repository_identity_compares_canonical_roots() {
+        let path_style = PathStyle::local();
+        let main = PathBuf::from(path!("/root/repo"));
+        let linked = PathBuf::from(path!("/root/worktrees/repo/agent-task-TASK-1"));
+
+        // The main checkout entity reports its work directory as the canonical
+        // root; the linked worktree entity reports the main checkout via
+        // `main_worktree_abs_path`, even though its own work directory differs.
+        let main_root = repository_root_path(None, &main, path_style);
+        let linked_root = repository_root_path(Some(&main), &linked, path_style);
+        assert!(
+            identity_paths_match(&main_root, &linked_root, path_style),
+            "same repository through different entity roots must compare equal: \
+             {main_root:?} vs {linked_root:?}"
+        );
+
+        // A different repository must not compare equal.
+        let other = PathBuf::from(path!("/root/other-repo"));
+        let other_root = repository_root_path(None, &other, path_style);
+        assert!(
+            !identity_paths_match(&main_root, &other_root, path_style),
+            "different repositories must not compare equal"
+        );
+
+        // The worktrees-directory prefix match used as a fallback when resolving
+        // a task worktree path must be case-insensitive on Windows.
+        if path_style.is_windows() {
+            let base = PathBuf::from(path!("/root/worktrees/repo"));
+            let upper = PathBuf::from(base.to_string_lossy().to_uppercase());
+            let worktree_path = upper.join("agent-task-TASK-1");
+            assert!(
+                identity_path_starts_with(&worktree_path, &base, path_style),
+                "Windows fallback prefix match must ignore case: {worktree_path:?} vs {base:?}"
+            );
+        }
+    }
+
+    /// The `repository_for_worktree_path` fallback compares a worktree path
+    /// against a repository's worktrees base directory. The base itself (equal
+    /// path) and paths below it must both match; sibling paths that merely
+    /// share a name prefix must not. Windows matches ignore case and separator
+    /// style, Unix matches stay case-sensitive.
+    #[test]
+    fn test_identity_path_starts_with_fallback_matching() {
+        let unix_base = PathBuf::from("/root/worktrees/repo");
+        let unix_extended = PathBuf::from("/root/worktrees/repo/agent-task-TASK-1");
+        assert!(
+            identity_path_starts_with(&unix_base, &unix_base, PathStyle::Unix),
+            "equal Unix paths must match"
+        );
+        assert!(
+            identity_path_starts_with(&unix_extended, &unix_base, PathStyle::Unix),
+            "extended Unix path must match"
+        );
+        assert!(
+            !identity_path_starts_with(
+                &PathBuf::from("/root/worktrees/repo-other/agent-task-TASK-1"),
+                &unix_base,
+                PathStyle::Unix
+            ),
+            "sibling Unix path sharing a name prefix must not match"
+        );
+        assert!(
+            !identity_path_starts_with(
+                &PathBuf::from("/root/Worktrees/repo/agent-task-TASK-1"),
+                &unix_base,
+                PathStyle::Unix
+            ),
+            "Unix fallback match must stay case-sensitive"
+        );
+
+        let windows_base = PathBuf::from(r"C:\root\worktrees\repo");
+        let windows_upper = PathBuf::from(r"c:\ROOT\Worktrees\REPO");
+        let windows_extended = PathBuf::from(r"C:\ROOT\WORKTREES\REPO\agent-task-TASK-1");
+        assert!(
+            identity_path_starts_with(&windows_base, &windows_base, PathStyle::Windows),
+            "equal Windows paths must match"
+        );
+        assert!(
+            identity_path_starts_with(&windows_base, &windows_upper, PathStyle::Windows),
+            "equal Windows paths differing only in case must match"
+        );
+        assert!(
+            identity_path_starts_with(&windows_extended, &windows_base, PathStyle::Windows),
+            "extended Windows path differing in case must match"
+        );
+        assert!(
+            identity_path_starts_with(
+                &PathBuf::from("C:/root/worktrees/repo/agent-task-TASK-1"),
+                &windows_base,
+                PathStyle::Windows
+            ),
+            "Windows fallback match must ignore separator style"
+        );
+        assert!(
+            !identity_path_starts_with(
+                &PathBuf::from(r"C:\root\worktrees\repo-other\agent-task-TASK-1"),
+                &windows_base,
+                PathStyle::Windows
+            ),
+            "sibling Windows path sharing a name prefix must not match"
+        );
+    }
+
+    /// P0: when the task worktree path falls inside an open worktree (an
+    /// umbrella root that contains a nested repository anchor),
+    /// `find_or_create_worktree` returns the containing worktree. Creation must
+    /// fail closed instead of silently registering the umbrella worktree.
+    #[gpui::test]
+    async fn test_umbrella_worktree_collision_fails_closed(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/root/umbrella"),
+            json!({
+                ".git": { "HEAD": "ref: refs/heads/main\n" },
+                "nested": { ".git": { "HEAD": "ref: refs/heads/main\n" } },
+            }),
+        )
+        .await;
+
+        for repo in ["umbrella", "umbrella/nested"] {
+            let dot_git = PathBuf::from(format!("/root/{repo}/.git"));
+            let sha = format!("{repo}-sha");
+            fs.with_git_state(&dot_git, true, |state| {
+                state.refs.insert("refs/heads/main".into(), sha.clone());
+                state.refs.insert("HEAD".into(), sha.clone());
+                state.branches.insert("main".into());
+            })
+            .unwrap();
+        }
+
+        let project = Project::test(fs.clone(), [path!("/root/umbrella").as_ref()], cx).await;
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        cx.run_until_parked();
+
+        let root = project_root_path(&project, cx);
+        let nested = root.join("nested");
+        let task = multi_repo_task("TASK-COLLIDE", AgentTaskStatus::Ready);
+
+        let (_, anchor_path, path_style, worktree_setting, _) = project
+            .read_with(cx, |project, cx| {
+                task_worktree_context(project, Some(&nested), cx)
+            })
+            .expect("nested repository anchor must resolve");
+        let expected_worktree_path =
+            task_worktree_path(&anchor_path, &worktree_setting, path_style, &task.id)
+                .expect("worktree path must resolve");
+        assert!(
+            expected_worktree_path.starts_with(&root),
+            "nested anchor worktree {expected_worktree_path:?} must land inside the open umbrella {root:?}"
+        );
+
+        let error = cx
+            .update(|cx| {
+                ensure_task_worktree_with_policy(
+                    project.clone(),
+                    &task,
+                    None,
+                    None,
+                    None,
+                    Some(nested.clone()),
+                    cx,
+                )
+            })
+            .await
+            .expect_err("a task worktree inside an open worktree must fail closed");
+
+        let message = error.to_string();
+        assert!(
+            message.contains("git worktree collision"),
+            "error must describe the collision, got: {message}"
+        );
+        assert!(
+            message.contains(&expected_worktree_path.display().to_string()),
+            "error must name the task worktree path, got: {message}"
+        );
+        assert!(
+            message.contains(&root.display().to_string()),
+            "error must name the containing worktree root, got: {message}"
+        );
+        assert!(
+            message.contains("multi-root") && message.contains("git.worktree_directory"),
+            "error must recommend a fix, got: {message}"
+        );
+        assert!(
+            !fs.is_dir(&expected_worktree_path).await,
+            "created git worktree must be removed on collision"
+        );
+        assert!(
+            task_worktree_path_for_id(&task.id).is_none(),
+            "collision must unregister the task worktree"
         );
     }
 

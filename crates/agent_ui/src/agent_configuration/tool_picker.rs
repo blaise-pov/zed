@@ -438,6 +438,7 @@ impl PickerDelegate for ToolPickerDelegate {
                     task_worktree_language_servers: default_profile.task_worktree_language_servers,
                     task_worktree_repo: None,
                     working_dir: None,
+                    private_files_exceptions: default_profile.private_files_exceptions.clone(),
                 });
 
             match item {

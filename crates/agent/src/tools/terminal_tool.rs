@@ -3555,6 +3555,7 @@ mod tests {
             task_worktree_language_servers: None,
             task_worktree_repo: None,
             working_dir: None,
+            private_files_exceptions: Vec::new(),
         };
 
         cx.read(|cx| {
@@ -3631,6 +3632,7 @@ mod tests {
             task_worktree_language_servers: None,
             task_worktree_repo: None,
             working_dir: None,
+            private_files_exceptions: Vec::new(),
         };
 
         cx.read(|cx| {
@@ -3685,6 +3687,7 @@ mod tests {
             task_worktree_language_servers: None,
             task_worktree_repo: None,
             working_dir: None,
+            private_files_exceptions: Vec::new(),
         };
 
         cx.read(|cx| {
@@ -3769,6 +3772,7 @@ mod tests {
             task_worktree_language_servers: None,
             task_worktree_repo: None,
             working_dir: None,
+            private_files_exceptions: Vec::new(),
         };
 
         cx.read(|cx| {
@@ -3826,6 +3830,7 @@ mod tests {
             task_worktree_language_servers: None,
             task_worktree_repo: None,
             working_dir: None,
+            private_files_exceptions: Vec::new(),
         };
 
         cx.update(|cx| {
@@ -3905,6 +3910,7 @@ mod tests {
             task_worktree_language_servers: None,
             task_worktree_repo: None,
             working_dir: None,
+            private_files_exceptions: Vec::new(),
         };
 
         cx.update(|cx| {
@@ -6078,9 +6084,7 @@ gamma"
             .await
             .expect_err("different env-var value should not match allow pattern");
         assert!(
-            error.contains("could not be approved")
-                || error.contains("denied")
-                || error.contains("disabled"),
+            error.contains("not allowlisted"),
             "expected denial for mismatched env value, got: {error}"
         );
         assert!(
@@ -7783,6 +7787,7 @@ gamma"
             task_worktree_language_servers: None,
             task_worktree_repo: None,
             working_dir: None,
+            private_files_exceptions: Vec::new(),
         };
         cx.update(|cx| {
             let mut settings = agent_settings::AgentSettings::get_global(cx).clone();
@@ -7830,6 +7835,7 @@ gamma"
             task_worktree_language_servers: None,
             task_worktree_repo: None,
             working_dir: None,
+            private_files_exceptions: Vec::new(),
         };
         cx.update(|cx| {
             let mut settings = agent_settings::AgentSettings::get_global(cx).clone();
@@ -7881,6 +7887,7 @@ gamma"
             task_worktree_language_servers: None,
             task_worktree_repo: None,
             working_dir: None,
+            private_files_exceptions: Vec::new(),
         };
         cx.update(|cx| {
             let mut settings = agent_settings::AgentSettings::get_global(cx).clone();
