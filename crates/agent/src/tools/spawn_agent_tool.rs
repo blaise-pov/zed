@@ -1914,7 +1914,7 @@ impl AgentTool for SpawnAgentTool {
                             .set_task_status_registered(task_id, status, &mut cx);
                     match timeout_step(
                         Some(task_id),
-                        "status_completed",
+                        "status_final",
                         step_timeouts.task_graph,
                         &cx,
                         status_fut,
@@ -1934,14 +1934,14 @@ impl AgentTool for SpawnAgentTool {
                         }
                         StepOutcome::Timeout => {
                             log::warn!(
-                                "status_completed timed out after {}s for task {task_id}",
+                                "status_final timed out after {}s for task {task_id}",
                                 step_timeouts.task_graph.as_secs()
                             );
                         }
                     }
                 }
             } else if let Some(ref task_id) = task_id {
-                log_lifecycle_step(Some(task_id), "status_completed", 0, "skipped");
+                log_lifecycle_step(Some(task_id), "status_final", 0, "skipped");
             }
             drop(session_guard);
 
@@ -2303,7 +2303,8 @@ async fn measure_turn_diff(
 /// The runtime gates the task graph status on this report, so a subagent that
 /// reports `blocked`, `failed`, or an `ESCALATE` blocker must not be recorded
 /// as completed. Parsing is best-effort: malformed input keeps the previous
-/// behavior (completed) and logs a warning.
+/// behavior (completed) and logs a warning. A `yaml` block nested inside a
+/// wider fenced or quoted code block is indistinguishable from the report.
 mod report {
     /// Final report emitted by a subagent: the last YAML block in its output.
     #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -2361,23 +2362,19 @@ mod report {
 
     /// Extract the last YAML report block matching the documented protocol.
     pub(super) fn parse_last_report(output: &str) -> ParseOutcome {
-        let mut last_parsed = None;
-        let mut saw_block = false;
-        for block in fenced_yaml_blocks(output) {
-            saw_block = true;
-            if let Some(report) = parse_block(&block) {
-                last_parsed = Some(report);
+        let blocks = fenced_yaml_blocks(output);
+        let Some(last_block) = blocks.last() else {
+            return match parse_block(output) {
+                Some(report) => ParseOutcome::Parsed(report),
+                None => ParseOutcome::Absent,
+            };
+        };
+        match parse_block(last_block) {
+            Some(report) => ParseOutcome::Parsed(report),
+            None => {
+                log::warn!("subagent report block is malformed; keeping task status unchanged");
+                ParseOutcome::Malformed
             }
-        }
-        if let Some(report) = last_parsed {
-            ParseOutcome::Parsed(report)
-        } else if saw_block {
-            log::warn!("subagent report block is malformed; keeping task status unchanged");
-            ParseOutcome::Malformed
-        } else if let Some(report) = parse_block(output) {
-            ParseOutcome::Parsed(report)
-        } else {
-            ParseOutcome::Absent
         }
     }
 
@@ -2620,6 +2617,20 @@ mod tests {
         let outcome = report::parse_last_report(output);
         let (status, _) = report::decide(&outcome, Some(1));
         assert_eq!(status, report::TargetStatus::Blocked);
+    }
+
+    #[test]
+    fn report_final_block_without_status_is_malformed() {
+        let output = "```yaml\nstatus: done\nsummary: first\nblockers: none\ndetail: none\n```\n\n```yaml\nsummary: final block without status\nblockers: none\n```";
+        assert_eq!(
+            report::parse_last_report(output),
+            report::ParseOutcome::Malformed
+        );
+        // A malformed final block fails open instead of reusing an earlier report.
+        let outcome = report::parse_last_report(output);
+        let (status, reason) = report::decide(&outcome, Some(0));
+        assert_eq!(status, report::TargetStatus::Completed);
+        assert_eq!(reason, None);
     }
 
     #[test]
