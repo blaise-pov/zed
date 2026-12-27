@@ -152,7 +152,8 @@ pub(crate) fn repository_for_worktree_path(
         let base =
             worktrees_directory_for_repo(anchor_path, &worktree_setting, snapshot.path_style)
                 .ok()?;
-        path.starts_with(&base).then(|| repository.clone())
+        identity_path_starts_with(path, &base, snapshot.path_style)
+            .then(|| repository.clone())
     })
 }
 
@@ -5829,6 +5830,18 @@ mod tests {
             !identity_paths_match(&main_root, &other_root, path_style),
             "different repositories must not compare equal"
         );
+
+        // The worktrees-directory prefix match used as a fallback when resolving
+        // a task worktree path must be case-insensitive on Windows.
+        if path_style.is_windows() {
+            let base = PathBuf::from(path!("/root/worktrees/repo"));
+            let upper = PathBuf::from(base.to_string_lossy().to_uppercase());
+            let worktree_path = upper.join("agent-task-TASK-1");
+            assert!(
+                identity_path_starts_with(&worktree_path, &base, path_style),
+                "Windows fallback prefix match must ignore case: {worktree_path:?} vs {base:?}"
+            );
+        }
     }
 
     /// P0: when the task worktree path falls inside an open worktree (an
