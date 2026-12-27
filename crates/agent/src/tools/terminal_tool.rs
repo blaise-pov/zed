@@ -6084,9 +6084,7 @@ gamma"
             .await
             .expect_err("different env-var value should not match allow pattern");
         assert!(
-            error.contains("could not be approved")
-                || error.contains("denied")
-                || error.contains("disabled"),
+            error.contains("not allowlisted"),
             "expected denial for mismatched env value, got: {error}"
         );
         assert!(
