@@ -13825,19 +13825,15 @@ mod internal_tests {
             .unwrap();
         }
 
-        let project = Project::test(fs.clone(), [path!("/root/proj").as_ref()], cx).await;
+        let umbrella_path = std::path::PathBuf::from(path!("/root/proj"));
+        let repo_a = umbrella_path.join("repo_a");
+        let repo_b = umbrella_path.join("repo_b");
+
+        // Open the project at the repository roots (multi-root layout). Opening
+        // it at the umbrella directory would place `../worktrees` inside that
+        // open worktree, which fails closed as a worktree collision.
+        let project = Project::test(fs.clone(), [repo_a.as_path(), repo_b.as_path()], cx).await;
         cx.run_until_parked();
-        let root_path = project.read_with(cx, |project, cx| {
-            project
-                .visible_worktrees(cx)
-                .next()
-                .expect("project has a root worktree")
-                .read(cx)
-                .abs_path()
-                .to_path_buf()
-        });
-        let repo_a = root_path.join("repo_a");
-        let repo_b = root_path.join("repo_b");
 
         let thread_store = cx.new(|cx| ThreadStore::new(cx));
         let agent =
@@ -13882,7 +13878,7 @@ mod internal_tests {
                     terminal_wrapper_command: None,
                     task_isolation: agent_settings::TaskIsolation::Required,
                     task_worktree_language_servers: None,
-                    task_worktree_repo: Some("repo_b".into()),
+                    task_worktree_repo: Some(repo_b.to_string_lossy().into_owned().into()),
                     working_dir: None,
                     private_files_exceptions: Vec::new(),
                 },
@@ -13946,7 +13942,34 @@ mod internal_tests {
             repo_b.file_name(),
             "worktree {worktree_path:?} must be grouped under the profile repository"
         );
+        let expected_worktree_path = umbrella_path
+            .join("worktrees")
+            .join("repo_b")
+            .join("agent-task-TASK-PROFILE-REPO");
+        assert_eq!(
+            util::paths::normalize_lexically(&worktree_path).ok().as_deref(),
+            util::paths::normalize_lexically(&expected_worktree_path).ok().as_deref(),
+            "worktree {worktree_path:?} must be the dedicated task worktree under repo_b"
+        );
         assert!(fs.is_dir(&worktree_path).await);
+
+        // The task must be registered against the dedicated task worktree
+        // entity, not the containing project worktree.
+        let task_worktree_root = cx.update(|cx| {
+            crate::task_worktree::task_worktree_entity_for_id(
+                project.entity_id(),
+                &crate::AgentTaskId::from("TASK-PROFILE-REPO"),
+            )
+            .map(|entity| entity.read(cx).abs_path().to_path_buf())
+        });
+        assert_eq!(
+            task_worktree_root
+                .as_deref()
+                .and_then(|root| util::paths::normalize_lexically(root).ok())
+                .as_deref(),
+            util::paths::normalize_lexically(&worktree_path).ok().as_deref(),
+            "registered task worktree entity must root at the dedicated worktree, not the containing worktree"
+        );
 
         // The task branch must live in repo_b, not the autodetected repo_a.
         let branch = "agent-task/TASK-PROFILE-REPO";

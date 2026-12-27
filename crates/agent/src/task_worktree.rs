@@ -826,26 +826,9 @@ pub fn ensure_task_worktree_with_options(
         // that worktree contains `worktree_path`, with a non-empty relative
         // path. Registering that entity would silently bind the task to the
         // containing worktree, breaking the subagent prompt root, path
-        // resolution, and grep scoping. Fail closed on any root mismatch when
-        // the containing worktree is a repository checkout: binding the task
-        // to another repository's checkout would run git operations in the
-        // wrong repository. A plain multi-repo workspace root is not a
-        // repository checkout, so containment there does not cross a
-        // repository boundary and keeps the existing behavior.
+        // resolution, and grep scoping. Fail closed on any root mismatch.
         let containing_root = cx.update(|cx| worktree_entity.read(cx).abs_path().to_path_buf());
-        let containing_is_repository_checkout = cx.update(|cx| {
-            project.read(cx).repositories(cx).values().any(|repository| {
-                let snapshot = repository.read(cx).snapshot();
-                let work_directory = snapshot.work_directory_abs_path.as_ref();
-                identity_paths_match(work_directory, &containing_root, snapshot.path_style)
-                    || snapshot.main_worktree_abs_path().is_some_and(|main| {
-                        identity_paths_match(main, &containing_root, snapshot.path_style)
-                    })
-            })
-        });
-        if containing_is_repository_checkout
-            && !identity_paths_match(&containing_root, &worktree_path, path_style)
-        {
+        if !identity_paths_match(&containing_root, &worktree_path, path_style) {
             if !path_exists {
                 let remove_task = repository.update(cx, |repository, _| {
                     repository.remove_worktree(worktree_path.clone(), true)
