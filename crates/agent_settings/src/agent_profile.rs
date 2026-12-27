@@ -131,6 +131,10 @@ impl AgentProfile {
         let working_dir = base_profile
             .as_ref()
             .and_then(|profile| profile.working_dir.clone());
+        let private_files_exceptions = base_profile
+            .as_ref()
+            .map(|profile| profile.private_files_exceptions.clone())
+            .unwrap_or_default();
 
         let profile_settings = AgentProfileSettings {
             name: name.into(),
@@ -151,7 +155,7 @@ impl AgentProfile {
             task_worktree_language_servers,
             task_worktree_repo,
             working_dir,
-            private_files_exceptions: Vec::new(),
+            private_files_exceptions,
         };
 
         match &origin {
@@ -292,8 +296,8 @@ impl From<DelegationContent> for Delegation {
 
 impl AgentProfileSettings {
     /// Compiles `private_files_exceptions` into a matcher. Returns `None` when
-    /// the profile has no exceptions; invalid globs are ignored so they never
-    /// widen access.
+    /// the profile has no exceptions. Invalid globs are skipped, matching the
+    /// lenient handling of `private_files`, so they never widen access.
     pub fn private_files_exceptions_matcher(&self) -> Option<PathMatcher> {
         let patterns: Vec<&str> = self
             .private_files_exceptions
@@ -303,13 +307,10 @@ impl AgentProfileSettings {
         if patterns.is_empty() {
             return None;
         }
-        match PathMatcher::new(patterns, PathStyle::local()) {
-            Ok(matcher) => Some(matcher),
-            Err(error) => {
-                log::error!("Ignoring invalid `private_files_exceptions` glob: {error}");
-                None
-            }
-        }
+        let matcher = PathMatcher::new_lenient(patterns, PathStyle::local(), |error| {
+            log::error!("Ignoring invalid `private_files_exceptions` glob: {error}");
+        });
+        Some(matcher)
     }
 
     pub fn effective_permission_mode(&self) -> AgentPermissionMode {
