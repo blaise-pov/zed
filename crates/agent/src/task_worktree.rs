@@ -826,9 +826,26 @@ pub fn ensure_task_worktree_with_options(
         // that worktree contains `worktree_path`, with a non-empty relative
         // path. Registering that entity would silently bind the task to the
         // containing worktree, breaking the subagent prompt root, path
-        // resolution, and grep scoping. Fail closed on any root mismatch.
+        // resolution, and grep scoping. Fail closed on any root mismatch when
+        // the containing worktree is a repository checkout: binding the task
+        // to another repository's checkout would run git operations in the
+        // wrong repository. A plain multi-repo workspace root is not a
+        // repository checkout, so containment there does not cross a
+        // repository boundary and keeps the existing behavior.
         let containing_root = cx.update(|cx| worktree_entity.read(cx).abs_path().to_path_buf());
-        if !identity_paths_match(&containing_root, &worktree_path, path_style) {
+        let containing_is_repository_checkout = cx.update(|cx| {
+            project.read(cx).repositories(cx).values().any(|repository| {
+                let snapshot = repository.read(cx).snapshot();
+                let work_directory = snapshot.work_directory_abs_path.as_ref();
+                identity_paths_match(work_directory, &containing_root, snapshot.path_style)
+                    || snapshot.main_worktree_abs_path().is_some_and(|main| {
+                        identity_paths_match(main, &containing_root, snapshot.path_style)
+                    })
+            })
+        });
+        if containing_is_repository_checkout
+            && !identity_paths_match(&containing_root, &worktree_path, path_style)
+        {
             if !path_exists {
                 let remove_task = repository.update(cx, |repository, _| {
                     repository.remove_worktree(worktree_path.clone(), true)
@@ -5842,6 +5859,73 @@ mod tests {
                 "Windows fallback prefix match must ignore case: {worktree_path:?} vs {base:?}"
             );
         }
+    }
+
+    /// The `repository_for_worktree_path` fallback compares a worktree path
+    /// against a repository's worktrees base directory. The base itself (equal
+    /// path) and paths below it must both match; sibling paths that merely
+    /// share a name prefix must not. Windows matches ignore case and separator
+    /// style, Unix matches stay case-sensitive.
+    #[test]
+    fn test_identity_path_starts_with_fallback_matching() {
+        let unix_base = PathBuf::from("/root/worktrees/repo");
+        let unix_extended = PathBuf::from("/root/worktrees/repo/agent-task-TASK-1");
+        assert!(
+            identity_path_starts_with(&unix_base, &unix_base, PathStyle::Unix),
+            "equal Unix paths must match"
+        );
+        assert!(
+            identity_path_starts_with(&unix_extended, &unix_base, PathStyle::Unix),
+            "extended Unix path must match"
+        );
+        assert!(
+            !identity_path_starts_with(
+                &PathBuf::from("/root/worktrees/repo-other/agent-task-TASK-1"),
+                &unix_base,
+                PathStyle::Unix
+            ),
+            "sibling Unix path sharing a name prefix must not match"
+        );
+        assert!(
+            !identity_path_starts_with(
+                &PathBuf::from("/root/Worktrees/repo/agent-task-TASK-1"),
+                &unix_base,
+                PathStyle::Unix
+            ),
+            "Unix fallback match must stay case-sensitive"
+        );
+
+        let windows_base = PathBuf::from(r"C:\root\worktrees\repo");
+        let windows_upper = PathBuf::from(r"c:\ROOT\Worktrees\REPO");
+        let windows_extended = PathBuf::from(r"C:\ROOT\WORKTREES\REPO\agent-task-TASK-1");
+        assert!(
+            identity_path_starts_with(&windows_base, &windows_base, PathStyle::Windows),
+            "equal Windows paths must match"
+        );
+        assert!(
+            identity_path_starts_with(&windows_base, &windows_upper, PathStyle::Windows),
+            "equal Windows paths differing only in case must match"
+        );
+        assert!(
+            identity_path_starts_with(&windows_extended, &windows_base, PathStyle::Windows),
+            "extended Windows path differing in case must match"
+        );
+        assert!(
+            identity_path_starts_with(
+                &PathBuf::from("C:/root/worktrees/repo/agent-task-TASK-1"),
+                &windows_base,
+                PathStyle::Windows
+            ),
+            "Windows fallback match must ignore separator style"
+        );
+        assert!(
+            !identity_path_starts_with(
+                &PathBuf::from(r"C:\root\worktrees\repo-other\agent-task-TASK-1"),
+                &windows_base,
+                PathStyle::Windows
+            ),
+            "sibling Windows path sharing a name prefix must not match"
+        );
     }
 
     /// P0: when the task worktree path falls inside an open worktree (an
