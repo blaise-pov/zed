@@ -780,6 +780,7 @@ fn insert_profile(
             task_worktree_language_servers: None,
             task_worktree_repo: None,
             working_dir: None,
+            private_files_exceptions: Vec::new(),
         },
     );
     agent_settings::AgentSettings::override_global(settings, cx);
@@ -820,6 +821,7 @@ fn insert_profile_with_delegation(
             task_worktree_language_servers: None,
             task_worktree_repo: None,
             working_dir: None,
+            private_files_exceptions: Vec::new(),
         },
     );
     agent_settings::AgentSettings::override_global(settings, cx);
@@ -852,6 +854,7 @@ fn insert_profile_with_isolation(
             task_worktree_language_servers: None,
             task_worktree_repo: None,
             working_dir: None,
+            private_files_exceptions: Vec::new(),
         },
     );
     agent_settings::AgentSettings::override_global(settings, cx);
@@ -907,6 +910,7 @@ fn insert_profile_with_write_scopes(cx: &mut App, profile_id: &str, scopes: &[&s
             task_worktree_language_servers: None,
             task_worktree_repo: None,
             working_dir: None,
+            private_files_exceptions: Vec::new(),
         },
     );
     agent_settings::AgentSettings::override_global(settings, cx);
@@ -15941,6 +15945,7 @@ async fn test_profile_write_scopes_allowed_and_denied(cx: &mut TestAppContext) {
         task_worktree_language_servers: None,
         task_worktree_repo: None,
         working_dir: None,
+        private_files_exceptions: Vec::new(),
     };
 
     // Path inside backend/** write_scope is allowed

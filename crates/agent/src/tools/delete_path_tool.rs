@@ -858,6 +858,7 @@ mod tests {
             task_worktree_language_servers: None,
             task_worktree_repo: None,
             working_dir: None,
+            private_files_exceptions: Vec::new(),
         };
 
         cx.update(|cx| {
@@ -948,6 +949,7 @@ mod tests {
             task_worktree_language_servers: None,
             task_worktree_repo: None,
             working_dir: None,
+            private_files_exceptions: Vec::new(),
         };
 
         cx.update(|cx| {

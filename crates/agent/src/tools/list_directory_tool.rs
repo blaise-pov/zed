@@ -16,6 +16,7 @@ use std::fmt::Write;
 use std::path::Path;
 use std::sync::Arc;
 use util::markdown::MarkdownInlineCode;
+use util::paths::PathMatcher;
 
 /// Lists files and directories in a given path. Prefer the `grep` or `find_path` tools when searching the codebase.
 ///
@@ -111,6 +112,7 @@ impl ListDirectoryTool {
         project: &Entity<Project>,
         project_path: &ProjectPath,
         input_path: &str,
+        private_files_exceptions: Option<&PathMatcher>,
         cx: &App,
     ) -> Result<String> {
         let worktree = project
@@ -135,8 +137,18 @@ impl ListDirectoryTool {
         let mut files = Vec::new();
 
         for entry in worktree_snapshot.child_entries(&project_path.path) {
+            // Profile-level exceptions exempt matching paths (and their
+            // ancestors) from the `private_files` mask, mirroring the parent
+            // directory check in `run`.
+            let private_exempt = private_files_exceptions.is_some_and(|matcher| {
+                entry
+                    .path
+                    .ancestors()
+                    .any(|ancestor| matcher.is_match(ancestor))
+            });
+
             // Skip private and excluded files and directories
-            if global_settings.is_path_private(&entry.path)
+            if (!private_exempt && global_settings.is_path_private(&entry.path))
                 || global_settings.is_path_excluded(&entry.path)
             {
                 continue;
@@ -144,7 +156,7 @@ impl ListDirectoryTool {
 
             let project_path: ProjectPath = (worktree_snapshot.id(), entry.path.clone()).into();
             if worktree_settings.is_path_excluded(&project_path.path)
-                || worktree_settings.is_path_private(&project_path.path)
+                || (!private_exempt && worktree_settings.is_path_private(&project_path.path))
             {
                 continue;
             }
@@ -215,6 +227,13 @@ impl AgentTool for ListDirectoryTool {
                 .map_err(|e| e.to_string())?;
 
             let task_worktree = cx.update(|cx| event_stream.task_worktree(cx));
+            // Profile-level exceptions to the `private_files` mask, compiled once
+            // per call. An invalid glob leaves the mask fully enforced.
+            let private_files_exceptions = cx.update(|cx| {
+                event_stream
+                    .profile_settings(cx)
+                    .and_then(|profile| profile.private_files_exceptions_matcher())
+            });
 
             // Sometimes models will return these even though we tell it to give a path and not a glob.
             // When this happens, just list the root worktree directories.
@@ -306,7 +325,14 @@ impl AgentTool for ListDirectoryTool {
                     );
                 }
 
-                if global_settings.is_path_private(&project_path.path) {
+                let private_exempt = private_files_exceptions.as_ref().is_some_and(|matcher| {
+                    project_path
+                        .path
+                        .ancestors()
+                        .any(|ancestor| matcher.is_match(ancestor))
+                });
+
+                if !private_exempt && global_settings.is_path_private(&project_path.path) {
                     anyhow::bail!(
                         "Cannot list directory because its path matches the user's global `private_files` setting: {}",
                         input.path
@@ -321,7 +347,7 @@ impl AgentTool for ListDirectoryTool {
                     );
                 }
 
-                if worktree_settings.is_path_private(&project_path.path) {
+                if !private_exempt && worktree_settings.is_path_private(&project_path.path) {
                     anyhow::bail!(
                         "Cannot list directory because its path matches the user's worktree `private_paths` setting: {}",
                         input.path
@@ -354,7 +380,13 @@ impl AgentTool for ListDirectoryTool {
 
             let list_path = input.path;
             cx.update(|cx| {
-                Self::build_directory_output(&project, &project_path, &list_path, cx)
+                Self::build_directory_output(
+                    &project,
+                    &project_path,
+                    &list_path,
+                    private_files_exceptions.as_ref(),
+                    cx,
+                )
             }).map_err(|e| e.to_string())
         })
     }
@@ -1398,6 +1430,181 @@ mod tests {
         assert!(
             err.contains("is outside the isolated task worktree"),
             "error message should name allowed root: {err}"
+        );
+    }
+
+    fn insert_profile_with_private_exceptions(
+        cx: &mut TestAppContext,
+        profile_id: &str,
+        patterns: &[&str],
+    ) {
+        use settings::Settings as _;
+
+        cx.update(|cx| {
+            let mut settings = agent_settings::AgentSettings::get_global(cx).clone();
+            let mut profile = settings
+                .profiles
+                .get(&settings.default_profile.clone())
+                .cloned()
+                .expect("built-in default profile should be present");
+            profile.name = profile_id.into();
+            profile.private_files_exceptions = patterns.iter().map(|p| Arc::from(*p)).collect();
+            settings.profiles.insert(
+                agent_settings::AgentProfileId(profile_id.into()),
+                profile,
+            );
+            agent_settings::AgentSettings::override_global(settings, cx);
+        });
+    }
+
+    #[gpui::test]
+    async fn test_list_directory_profile_private_files_exceptions(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/project"),
+            json!({
+                ".secretdir": {
+                    "config": "special configuration"
+                },
+                ".private_dir": {
+                    "data": "sensitive"
+                }
+            }),
+        )
+        .await;
+
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.project.worktree.private_files = Some(
+                        vec![
+                            "**/.secretdir".to_string(),
+                            "**/.private_dir".to_string(),
+                        ]
+                        .into(),
+                    );
+                });
+            });
+        });
+
+        let project = Project::test(fs.clone(), [path!("/project").as_ref()], cx).await;
+        let tool = Arc::new(ListDirectoryTool::new(project));
+
+        insert_profile_with_private_exceptions(cx, "secrets_auditor", &["**/.secretdir"]);
+        let exempt_profile_id = agent_settings::AgentProfileId("secrets_auditor".into());
+
+        // Exception-matching directory is allowed under the profile.
+        let result = cx
+            .update(|cx| {
+                let input = ListDirectoryToolInput {
+                    path: "project/.secretdir".into(),
+                };
+                tool.clone().run(
+                    ToolInput::resolved(input),
+                    ToolCallEventStream::test_with_profile(exempt_profile_id.clone()).0,
+                    cx,
+                )
+            })
+            .await;
+        let output = match result {
+            Ok(output) => output,
+            Err(err) => panic!("exception-matching private directory should be listable: {err}"),
+        };
+        // `private_files` matches the directory and its ancestors, so the
+        // children are exempted too and must appear in the listing.
+        assert!(
+            output.contains("config"),
+            "listing an exempt directory should return its children: {output}"
+        );
+
+        // Non-matching private directory stays denied under the same profile.
+        let result = cx
+            .update(|cx| {
+                let input = ListDirectoryToolInput {
+                    path: "project/.private_dir".into(),
+                };
+                tool.clone().run(
+                    ToolInput::resolved(input),
+                    ToolCallEventStream::test_with_profile(exempt_profile_id.clone()).0,
+                    cx,
+                )
+            })
+            .await;
+        let err = result.unwrap_err();
+        assert!(
+            err.contains("private_files") || err.contains("private_paths"),
+            "non-matching private directory should stay denied: {err}"
+        );
+
+        // Sessions without the exception profile stay denied.
+        let result = cx
+            .update(|cx| {
+                let input = ListDirectoryToolInput {
+                    path: "project/.secretdir".into(),
+                };
+                tool.clone()
+                    .run(ToolInput::resolved(input), ToolCallEventStream::test().0, cx)
+            })
+            .await;
+        let err = result.unwrap_err();
+        assert!(
+            err.contains("private_files") || err.contains("private_paths"),
+            "sessions without the exception profile should stay denied: {err}"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_list_directory_profile_exception_lists_children(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/project"),
+            json!({
+                "secret_dir": {
+                    "a.txt": "first",
+                    "b.txt": "second"
+                }
+            }),
+        )
+        .await;
+
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.project.worktree.private_files =
+                        Some(vec!["**/secret_dir".to_string()].into());
+                });
+            });
+        });
+
+        let project = Project::test(fs.clone(), [path!("/project").as_ref()], cx).await;
+        let tool = Arc::new(ListDirectoryTool::new(project));
+
+        insert_profile_with_private_exceptions(cx, "secrets_auditor", &["**/secret_dir"]);
+        let exempt_profile_id = agent_settings::AgentProfileId("secrets_auditor".into());
+
+        let result = cx
+            .update(|cx| {
+                let input = ListDirectoryToolInput {
+                    path: "project/secret_dir".into(),
+                };
+                tool.clone().run(
+                    ToolInput::resolved(input),
+                    ToolCallEventStream::test_with_profile(exempt_profile_id.clone()).0,
+                    cx,
+                )
+            })
+            .await;
+        let output = match result {
+            Ok(output) => output,
+            Err(err) => panic!("exempt directory should be listable: {err}"),
+        };
+        assert!(
+            output.contains("a.txt") && output.contains("b.txt"),
+            "exempt directory should return its children: {output}"
         );
     }
 }

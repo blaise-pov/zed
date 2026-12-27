@@ -13581,6 +13581,7 @@ mod internal_tests {
                 task_worktree_language_servers: None,
                 task_worktree_repo: None,
                 working_dir: None,
+                private_files_exceptions: Vec::new(),
             };
             let mut repo_child = profile("repo_child");
             repo_child.task_worktree_repo = Some("repo_b".into());
@@ -13883,6 +13884,7 @@ mod internal_tests {
                     task_worktree_language_servers: None,
                     task_worktree_repo: Some("repo_b".into()),
                     working_dir: None,
+                    private_files_exceptions: Vec::new(),
                 },
             );
             agent_settings::AgentSettings::override_global(settings, cx);
