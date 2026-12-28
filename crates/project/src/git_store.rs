@@ -1041,6 +1041,11 @@ impl GitStore {
         self.project = Some(project);
     }
 
+    /// The owning project, if the store has been attached to one.
+    pub fn project(&self) -> Option<WeakEntity<Project>> {
+        self.project.clone()
+    }
+
     pub fn init(client: &AnyProtoClient) {
         client.add_entity_request_handler(Self::handle_get_remotes);
         client.add_entity_request_handler(Self::handle_get_branches);
@@ -6319,10 +6324,11 @@ impl RepositorySnapshot {
         }
     }
 
-    /// The path that anchors a linked worktree's location: the main worktree
-    /// when one exists, otherwise the repository's identity path (relevant for
-    /// bare repositories), falling back to the common Git directory.
-    fn linked_worktree_anchor_path(&self) -> &Path {
+    /// The path that anchors a linked worktree's location: the main checkout
+    /// when one exists, otherwise the repository's local identity path
+    /// (relevant for bare repositories), falling back to the common Git
+    /// directory when the path style is not local.
+    pub fn linked_worktree_anchor_path(&self) -> &Path {
         self.main_worktree_abs_path()
             .or_else(|| repo_identity_path_if_local(&self.common_dir_abs_path, self.path_style))
             .unwrap_or(self.common_dir_abs_path.as_ref())

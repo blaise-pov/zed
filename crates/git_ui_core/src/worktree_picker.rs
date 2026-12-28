@@ -11,7 +11,9 @@ use gpui::{
     Render, SharedString, Styled, Subscription, Task, TaskExt, WeakEntity, Window, actions,
 };
 use picker::{Picker, PickerDelegate, PickerEditorPosition};
-use project::{Project, git_store::RepositoryEvent, repo_identity_path_if_local};
+use project::{
+    Project, git_store::RepositoryEvent, repo_identity_path_if_local, worktrees_directory_for_repo,
+};
 use ui::{
     Button, CommonAnimationExt as _, Divider, HighlightedLabel, IconButton, KeyBinding, ListItem,
     ListItemSpacing, ListSubHeader, Tooltip, prelude::*,
@@ -23,7 +25,10 @@ use workspace::{
 };
 
 use crate::notifications::show_error_toast;
-use crate::worktree_service::{RemoteBranchName, WorktreeCreateTarget, worktree_create_targets};
+use crate::worktree_service::{
+    RemoteBranchName, WorktreeCreateTarget, resolve_worktree_directory_setting,
+    worktree_create_targets,
+};
 use zed_actions::{
     CreateWorktree, NewWorktreeBranchTarget, OpenWorktreeInNewWindow, OpenWorktreeSetupTasks,
     SwitchWorktree,
@@ -521,6 +526,23 @@ impl WorktreePickerDelegate {
         let display_name = worktree.directory_name(self.worktree_name_anchor());
         let workspace = self.workspace.clone();
 
+        // Derive the managed base from the project-local (or global)
+        // `git.worktree_directory` so removal prunes empty ancestors under
+        // the same base creation used. Fall back to the default behavior when
+        // derivation fails.
+        let managed_base = {
+            let project = self.project.clone();
+            let (anchor_path, path_style) = {
+                let snapshot = repo.read(cx).snapshot();
+                (
+                    snapshot.linked_worktree_anchor_path().to_path_buf(),
+                    snapshot.path_style,
+                )
+            };
+            let setting = resolve_worktree_directory_setting(Some(&project), &anchor_path, cx);
+            worktrees_directory_for_repo(&anchor_path, &setting, path_style).ok()
+        };
+
         self.deleting_worktree_paths.insert(path.clone());
         if self.hovered_delete_index == Some(ix) {
             self.hovered_delete_index = None;
@@ -529,7 +551,13 @@ impl WorktreePickerDelegate {
 
         cx.spawn_in(window, async move |picker, cx| {
             let initial_result = match repo
-                .update(cx, |repo, _| repo.remove_worktree(path.clone(), force))
+                .update(cx, |repo, _| {
+                    repo.remove_worktree_with_managed_base(
+                        path.clone(),
+                        force,
+                        managed_base.clone(),
+                    )
+                })
                 .await
             {
                 Ok(result) => result,
@@ -595,7 +623,13 @@ impl WorktreePickerDelegate {
                         }
 
                         let retry = match repo
-                            .update(cx, |repo, _| repo.remove_worktree(path.clone(), true))
+                            .update(cx, |repo, _| {
+                                repo.remove_worktree_with_managed_base(
+                                    path.clone(),
+                                    true,
+                                    managed_base.clone(),
+                                )
+                            })
                             .await
                         {
                             Ok(result) => result,
