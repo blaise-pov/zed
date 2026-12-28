@@ -4203,6 +4203,82 @@ async fn detect_repo_author(
     Some((name.into(), email.into()))
 }
 
+/// Returns `Some(true)` when `ancestor` is reachable from `descendant` by
+/// walking commit parents, `Some(false)` when it provably is not, and `None`
+/// when the commit graph is unavailable (e.g. a synthetic fake repository that
+/// did not record the commits). Walks with the `commit_data_reader` so it works
+/// identically for real and fake repositories without shelling out.
+async fn is_ancestor(
+    git_repo: &Arc<dyn git::repository::GitRepository>,
+    ancestor: &str,
+    descendant: &str,
+) -> Result<Option<bool>> {
+    if ancestor == descendant {
+        return Ok(Some(true));
+    }
+    let reader = match git_repo.commit_data_reader() {
+        Ok(reader) => reader,
+        Err(_) => return Ok(None),
+    };
+    traverse_commit_parents(reader, ancestor, descendant).await
+}
+
+/// Returns `Some(true)` when `merge_sha` is a commit that contains `goal_sha`
+/// among its first-parent/merge ancestry, `Some(false)` when it provably does
+/// not, and `None` when the commit graph is unavailable.
+async fn is_merge_commit_containing(
+    git_repo: &Arc<dyn git::repository::GitRepository>,
+    merge_sha: &str,
+    goal_sha: &str,
+) -> Result<Option<bool>> {
+    is_ancestor(git_repo, goal_sha, merge_sha).await
+}
+
+async fn traverse_commit_parents(
+    reader: git::repository::CommitDataReader,
+    ancestor: &str,
+    descendant: &str,
+) -> Result<Option<bool>> {
+    let ancestor_oid = match ancestor.parse::<git::Oid>() {
+        Ok(oid) => oid,
+        Err(_) => return Ok(None),
+    };
+    let descendant_oid = match descendant.parse::<git::Oid>() {
+        Ok(oid) => oid,
+        Err(_) => return Ok(None),
+    };
+
+    let mut stack = vec![descendant_oid];
+    let mut visited = std::collections::HashSet::new();
+    let mut provable = true;
+    while let Some(oid) = stack.pop() {
+        if !visited.insert(oid) {
+            continue;
+        }
+        if oid == ancestor_oid {
+            return Ok(Some(true));
+        }
+        match reader.read(oid).await {
+            Ok(commit) => {
+                for parent in commit.parents {
+                    stack.push(parent);
+                }
+            }
+            Err(_) => {
+                // Commit graph data is unavailable or the commit is absent;
+                // ancestry cannot be proven either way.
+                provable = false;
+                break;
+            }
+        }
+    }
+    if provable {
+        Ok(Some(false))
+    } else {
+        Ok(None)
+    }
+}
+
 pub fn merge_task_branch_into_goal(
     project: Entity<Project>,
     task_id: &AgentTaskId,
@@ -4249,18 +4325,19 @@ pub fn merge_task_branch_into_goal(
             });
         }
 
-        let base_sha = task_worktree_base_sha(&task_id);
         let task_files = task_worktree_changed_files(&task_id);
 
-        let is_fast_forward = match &base_sha {
-            Some(base) => base == &goal_sha,
-            None => {
-                let reg = REGISTRY.read();
-                reg.goal_history
-                    .get(&goal_id)
-                    .map_or(true, |h| h.is_empty())
-            }
-        };
+        // A fast-forward is valid only when the current goal tip is already
+        // contained in the task branch history. The recorded worktree base is a
+        // heuristic, not proof of ancestry: re-ensuring or resuming a task
+        // records the current goal tip as its base even when the existing task
+        // branch does not contain it, so trusting the base alone moves the goal
+        // ref to the bare task tip and silently drops sibling integration
+        // merges. Only advance by fast-forward when ancestry is proven; when it
+        // cannot be proven, create a merge commit (which always contains the
+        // previous goal tip).
+        let goal_is_ancestor_of_task = is_ancestor(&git_repo, &goal_sha, &task_sha).await?;
+        let is_fast_forward = goal_is_ancestor_of_task == Some(true);
 
         if is_fast_forward {
             // Fast-forward case: merge-base == goal-tip.
@@ -4315,6 +4392,7 @@ pub fn merge_task_branch_into_goal(
         // Non-fast-forward: another task merged into goal branch earlier.
         #[cfg(any(test, feature = "test-support"))]
         if file_system.is_fake() {
+            let base_sha = task_worktree_base_sha(&task_id);
             let goal_changed_files_since_base =
                 get_goal_changed_files_since(&goal_id, base_sha.as_deref());
             let mut detected_conflicts: Vec<String> = Vec::new();
@@ -4367,6 +4445,12 @@ pub fn merge_task_branch_into_goal(
             }
         };
 
+        if is_merge_commit_containing(&git_repo, &merge_sha, &goal_sha).await? == Some(false) {
+            anyhow::bail!(
+                "refusing to advance goal branch {goal_branch} to {merge_sha}: \
+                 merge commit does not contain the previous goal tip {goal_sha}"
+            );
+        }
         let update_task = repository.update(cx, |repository, _| {
             repository.update_ref(goal_ref.clone(), merge_sha.clone())
         });
@@ -6725,6 +6809,377 @@ mod tests {
             })
             .unwrap();
         assert_eq!(current_goal_sha, Some(merge_sha));
+    }
+
+    /// Mirrors `fs::fake_git_repo::string_to_oid`: fake commit parents are
+    /// recorded as the hashed OID of each parent string when the string is
+    /// not itself a valid OID.
+    fn fake_string_to_oid(s: &str) -> git::Oid {
+        if let Ok(oid) = s.parse::<git::Oid>() {
+            oid
+        } else {
+            use std::hash::{Hash as _, Hasher as _};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            s.hash(&mut hasher);
+            let h1 = hasher.finish();
+            "oid".hash(&mut hasher);
+            let h2 = hasher.finish();
+            let mut bytes = [0u8; 20];
+            bytes[0..8].copy_from_slice(&h1.to_be_bytes());
+            bytes[8..16].copy_from_slice(&h2.to_be_bytes());
+            bytes[16..20].copy_from_slice(&(h1 ^ h2).to_be_bytes()[0..4]);
+            git::Oid::from_bytes(&bytes).expect("20 bytes is valid Oid")
+        }
+    }
+
+    /// Walks the fake repository's recorded commit graph (merge commits from
+    /// `commit_tree`) and the explicit `tip_parents` edges supplied for
+    /// synthetic task commits, returning whether `ancestor` is reachable from
+    /// `descendant` through commit parents. Parent OIDs recorded by the fake
+    /// repo are mapped back to raw tip strings via the supplied aliases.
+    fn fake_commit_is_ancestor(
+        fs: &FakeFs,
+        dot_git: &Path,
+        tip_parents: &HashMap<String, Vec<String>>,
+        ancestor: &str,
+        descendant: &str,
+    ) -> bool {
+        fs.with_git_state(dot_git, false, |state| {
+            // Build a lookup from hashed-parent OID string -> raw sha string.
+            let mut oid_to_raw: HashMap<String, String> = HashMap::new();
+            for raw in tip_parents.keys() {
+                oid_to_raw.insert(fake_string_to_oid(raw).to_string(), raw.clone());
+            }
+            let graph: HashMap<String, Vec<String>> = state
+                .graph_commits
+                .iter()
+                .map(|commit| {
+                    (
+                        commit.sha.to_string(),
+                        commit
+                            .parents
+                            .iter()
+                            .map(|p| {
+                                let p = p.to_string();
+                                oid_to_raw.get(&p).cloned().unwrap_or(p)
+                            })
+                            .collect(),
+                    )
+                })
+                .collect();
+            let mut stack = vec![descendant.to_string()];
+            let mut visited = HashSet::new();
+            while let Some(sha) = stack.pop() {
+                if sha == ancestor {
+                    return true;
+                }
+                if !visited.insert(sha.clone()) {
+                    continue;
+                }
+                let resolved = state.refs.get(&sha).cloned().unwrap_or(sha);
+                if resolved == ancestor {
+                    return true;
+                }
+                if let Some(parents) = graph.get(&resolved) {
+                    stack.extend(parents.iter().cloned());
+                }
+                if let Some(parents) = tip_parents.get(&resolved) {
+                    stack.extend(parents.iter().cloned());
+                }
+            }
+            false
+        })
+        .unwrap()
+    }
+
+    /// Returns the parent list of a merge commit recorded in the fake repo's
+    /// graph, mapped back to raw sha strings where known.
+    fn fake_commit_parents(
+        fs: &FakeFs,
+        dot_git: &Path,
+        tip_parents: &HashMap<String, Vec<String>>,
+        sha: &str,
+    ) -> Option<Vec<String>> {
+        let mut oid_to_raw: HashMap<String, String> = HashMap::new();
+        for raw in tip_parents.keys() {
+            oid_to_raw.insert(fake_string_to_oid(raw).to_string(), raw.clone());
+        }
+        fs.with_git_state(dot_git, false, |state| {
+            state
+                .graph_commits
+                .iter()
+                .find(|commit| commit.sha.to_string() == sha)
+                .map(|commit| {
+                    commit
+                        .parents
+                        .iter()
+                        .map(|p| {
+                            let p = p.to_string();
+                            oid_to_raw.get(&p).cloned().unwrap_or(p)
+                        })
+                        .collect()
+                })
+        })
+        .unwrap()
+    }
+
+    #[gpui::test]
+    async fn test_regression_resumed_task_merge_back_preserves_sibling_integration_merges(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/root"),
+            json!({
+                ".git": { "HEAD": "ref: refs/heads/main\n" }
+            }),
+        )
+        .await;
+
+        let dot_git = std::path::Path::new(path!("/root/.git"));
+        fs.with_git_state(dot_git, true, |state| {
+            state
+                .refs
+                .insert("refs/heads/main".into(), "main-sha-resume".into());
+            state.refs.insert("HEAD".into(), "main-sha-resume".into());
+            state.branches.insert("main".into());
+        })
+        .unwrap();
+
+        let project = Project::test(fs.clone(), [path!("/root").as_ref()], cx).await;
+        let goal_id = "GOAL-RESUME";
+
+        let task_a = AgentTaskSummary {
+            id: AgentTaskId::from("TASK-RESUME-A"),
+            parent_id: None,
+            goal_id: None,
+            title: "Task A".to_string(),
+            status: AgentTaskStatus::Ready,
+            attempt: 1,
+            assignee: None,
+            write_scopes: vec![],
+            created_at: None,
+            assigned_profile: None,
+            model: None,
+            session_id: None,
+            metrics: None,
+        };
+        let task_b = AgentTaskSummary {
+            id: AgentTaskId::from("TASK-RESUME-B"),
+            parent_id: None,
+            goal_id: None,
+            title: "Task B".to_string(),
+            status: AgentTaskStatus::Ready,
+            attempt: 1,
+            assignee: None,
+            write_scopes: vec![],
+            created_at: None,
+            assigned_profile: None,
+            model: None,
+            session_id: None,
+            metrics: None,
+        };
+
+        let path_a = cx
+            .update(|cx| {
+                ensure_task_worktree_with_policy(
+                    project.clone(),
+                    &task_a,
+                    Some(goal_id.to_string()),
+                    None,
+                    None,
+                    None,
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        let path_b = cx
+            .update(|cx| {
+                ensure_task_worktree_with_policy(
+                    project.clone(),
+                    &task_b,
+                    Some(goal_id.to_string()),
+                    None,
+                    None,
+                    None,
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+
+        fs.save(
+            &path_a.join("file_a.txt"),
+            &"task a content".into(),
+            text::LineEnding::Unix,
+        )
+        .await
+        .unwrap();
+        fs.save(
+            &path_b.join("file_b.txt"),
+            &"task b content".into(),
+            text::LineEnding::Unix,
+        )
+        .await
+        .unwrap();
+
+        // Integrate task A, then task B, producing a goal branch with an
+        // integration merge commit for each sibling task.
+        let details_a = cx
+            .update(|cx| commit_and_merge_task_worktree(project.clone(), &task_a.id, false, cx))
+            .await
+            .unwrap();
+        let task_a_tip = details_a.merged_into.expect("task a merged").sha;
+
+        let details_b = cx
+            .update(|cx| commit_and_merge_task_worktree(project.clone(), &task_b.id, false, cx))
+            .await
+            .unwrap();
+        let task_b_tip = details_b.head_sha.clone().expect("task b committed");
+        let goal_before_resume = details_b.merged_into.expect("task b merged").sha;
+
+        // Sanity: the goal tip before the resume contains both task tips.
+        // Task commits are synthetic strings not recorded in the fake graph,
+        // so record the known parent edges for the ancestry walk.
+        let mut tip_parents: HashMap<String, Vec<String>> = HashMap::new();
+        tip_parents.insert(task_a_tip.clone(), vec![]);
+        tip_parents.insert(task_b_tip.clone(), vec![]);
+        assert!(fake_commit_is_ancestor(
+            &fs,
+            dot_git,
+            &tip_parents,
+            &task_a_tip,
+            &goal_before_resume
+        ));
+        assert!(fake_commit_is_ancestor(
+            &fs,
+            dot_git,
+            &tip_parents,
+            &task_b_tip,
+            &goal_before_resume
+        ));
+
+        // Simulate the resume path: the task worktree is ensured again from the
+        // goal while the existing task branch stays on the old tip. The ensure
+        // records the CURRENT goal tip as the task's base sha even though the
+        // existing task branch does not contain it. A merge-back that trusted
+        // `base_sha == goal_sha` as a fast-forward would then move the goal ref
+        // to the bare task tip, dropping the sibling integration merges.
+        let resumed_path = cx
+            .update(|cx| {
+                ensure_task_worktree_with_options(
+                    project.clone(),
+                    &task_a,
+                    Some(goal_id.to_string()),
+                    None,
+                    None,
+                    None,
+                    false,
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            task_worktree_base_sha(&task_a.id),
+            Some(goal_before_resume.clone()),
+            "re-ensure records the current goal tip as the base sha"
+        );
+        assert_eq!(
+            task_worktree_checkout_target(&task_a.id),
+            None,
+            "resumed task must remain in worktree (merge-back) mode"
+        );
+
+        // The resumed session commits a new change on top of task A's tip.
+        fs.save(
+            &resumed_path.join("file_a_followup.txt"),
+            &"task a followup".into(),
+            text::LineEnding::Unix,
+        )
+        .await
+        .unwrap();
+
+        let details_resumed =
+            cx.update(|cx| commit_and_merge_task_worktree(project.clone(), &task_a.id, false, cx))
+                .await
+                .unwrap();
+        assert_eq!(details_resumed.commit_error, None);
+        assert_eq!(details_resumed.merge_conflict, None);
+        let resumed_task_tip = details_resumed.head_sha.clone();
+        let merged = details_resumed
+            .merged_into
+            .expect("resumed task must merge back into the goal branch");
+        let goal_after_resume = merged.sha;
+
+        if let Some(ref resumed_task_tip) = resumed_task_tip {
+            // The resumed commit was created on top of the existing task tip.
+            tip_parents.insert(resumed_task_tip.clone(), vec![task_a_tip.clone()]);
+        }
+
+        assert_ne!(
+            goal_after_resume, goal_before_resume,
+            "goal tip must advance"
+        );
+        assert_eq!(
+            task_worktree_goal_branch(&task_a.id),
+            Some(format!("agent-goal/{goal_id}")),
+        );
+
+        // The bug advanced the goal ref to the bare task tip, dropping the
+        // sibling integration merges. Assert the new goal tip still contains
+        // the previous goal tip (with both sibling integration merges), the
+        // sibling task tip, and the resumed task's new commit.
+        assert!(
+            fake_commit_is_ancestor(&fs, dot_git, &tip_parents, &goal_before_resume, &goal_after_resume),
+            "previous goal tip ({goal_before_resume}) must remain reachable from the new goal tip ({goal_after_resume}); merge-back must not fast-forward to the bare task tip"
+        );
+        assert!(
+            fake_commit_is_ancestor(&fs, dot_git, &tip_parents, &task_b_tip, &goal_after_resume),
+            "sibling task tip ({task_b_tip}) must remain reachable from the new goal tip"
+        );
+        assert!(
+            fake_commit_is_ancestor(&fs, dot_git, &tip_parents, &task_a_tip, &goal_after_resume),
+            "previous task tip ({task_a_tip}) must remain reachable from the new goal tip"
+        );
+        if let Some(ref resumed_task_tip) = resumed_task_tip {
+            assert_ne!(
+                resumed_task_tip, &goal_after_resume,
+                "goal tip must not be the bare resumed task tip"
+            );
+            assert!(
+                fake_commit_is_ancestor(
+                    &fs,
+                    dot_git,
+                    &tip_parents,
+                    resumed_task_tip,
+                    &goal_after_resume
+                ),
+                "resumed task tip must be reachable from the new goal tip"
+            );
+        }
+
+        // The new goal tip must be a merge commit (2 parents), not a
+        // fast-forward pointer to the task branch tip.
+        let merge_parents = fake_commit_parents(&fs, dot_git, &tip_parents, &goal_after_resume)
+            .expect("new goal tip must be a recorded merge commit");
+        assert_eq!(
+            merge_parents.len(),
+            2,
+            "resumed merge-back must create a two-parent merge commit on the goal branch"
+        );
+        assert!(
+            merge_parents.contains(&goal_before_resume),
+            "merge commit parents must include the previous goal tip"
+        );
+        if let Some(ref resumed_task_tip) = resumed_task_tip {
+            assert!(
+                merge_parents.contains(resumed_task_tip),
+                "merge commit parents must include the resumed task tip"
+            );
+        }
     }
 
     #[gpui::test]
