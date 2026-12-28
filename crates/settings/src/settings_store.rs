@@ -1182,11 +1182,13 @@ impl SettingsStore {
                                 });
                         }
                     }
+                    let new_git = new_settings.git.clone();
                     let mut new_content = SettingsContent {
                         project: new_settings,
                         ..Default::default()
                     };
                     new_content.agent = new_agent;
+                    new_content.git = new_git;
                     match self.local_settings.entry((root_id, directory_path)) {
                         btree_map::Entry::Vacant(v) => {
                             v.insert(new_content);
