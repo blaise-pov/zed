@@ -1282,6 +1282,11 @@ mod git_worktrees {
         let err = worktrees_directory_for_repo(work_dir, "///", PathStyle::Unix).unwrap_err();
         assert!(err.to_string().contains("relative path"));
 
+        // Invalid: Windows absolute path
+        let err = worktrees_directory_for_repo(Path::new("D:/proj"), "D:/abs", PathStyle::Windows)
+            .unwrap_err();
+        assert!(err.to_string().contains("must be a relative path"));
+
         // Invalid: escapes too far up
         let err = worktrees_directory_for_repo(work_dir, "../../other-project/wt", PathStyle::Unix)
             .unwrap_err();

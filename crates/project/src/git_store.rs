@@ -9587,6 +9587,15 @@ impl Repository {
     }
 
     pub fn remove_worktree(&mut self, path: PathBuf, force: bool) -> oneshot::Receiver<Result<()>> {
+        self.remove_worktree_with_managed_base(path, force, None)
+    }
+
+    pub fn remove_worktree_with_managed_base(
+        &mut self,
+        path: PathBuf,
+        force: bool,
+        managed_base: Option<PathBuf>,
+    ) -> oneshot::Receiver<Result<()>> {
         let id = self.id;
         let repository_anchor_path: Arc<Path> = self.linked_worktree_anchor_path().into();
         self.send_job(
@@ -9630,15 +9639,18 @@ impl Repository {
 
                         backend.remove_worktree(path.clone(), force).await?;
 
-                        let managed_worktree_base = cx.update(|cx| {
-                            let setting = &ProjectSettings::get_global(cx).git.worktree_directory;
-                            worktrees_directory_for_repo(
-                                &repository_anchor_path,
-                                setting,
-                                PathStyle::local(),
-                            )
-                            .log_err()
-                        });
+                        let managed_worktree_base = match managed_base {
+                            Some(base) => Some(base),
+                            None => cx.update(|cx| {
+                                let setting = &ProjectSettings::get_global(cx).git.worktree_directory;
+                                worktrees_directory_for_repo(
+                                    &repository_anchor_path,
+                                    setting,
+                                    PathStyle::local(),
+                                )
+                                .log_err()
+                            }),
+                        };
 
                         if let Some(managed_worktree_base) = managed_worktree_base {
                             remove_empty_managed_worktree_ancestors(
