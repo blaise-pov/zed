@@ -21,7 +21,6 @@ use project::{
 use prompt_store::WorktreeContext;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use settings::Settings;
 use util::ResultExt;
 use util::paths::PathStyle;
 
@@ -140,15 +139,13 @@ pub(crate) fn repository_for_worktree_path(
     if let Some(repository) = repository_for_path(project, path, cx) {
         return Some(repository);
     }
-    let worktree_setting = ProjectSettings::get_global(cx)
-        .git
-        .worktree_directory
-        .clone();
     project.repositories(cx).values().find_map(|repository| {
         let snapshot = repository.read(cx).snapshot();
         let anchor_path = snapshot
             .main_worktree_abs_path()
             .unwrap_or(snapshot.work_directory_abs_path.as_ref());
+        let worktree_setting =
+            ProjectSettings::worktree_directory_for_repo(project, anchor_path, cx);
         let base =
             worktrees_directory_for_repo(anchor_path, &worktree_setting, snapshot.path_style)
                 .ok()?;
@@ -194,6 +191,28 @@ pub(crate) fn task_worktree_context(
     worktree_context_for_repository(project, repository, cx)
 }
 
+/// Derives the managed worktree base for `anchor_path` so removals prune
+/// empty ancestor directories under the project-local or global
+/// `git.worktree_directory`. On derivation failure logs and returns `None`.
+fn derive_managed_worktree_base(
+    project: &Project,
+    anchor_path: &Path,
+    cx: &App,
+) -> Option<PathBuf> {
+    let worktree_setting = ProjectSettings::worktree_directory_for_repo(project, anchor_path, cx);
+    let path_style = project.path_style(cx);
+    match worktrees_directory_for_repo(anchor_path, &worktree_setting, path_style) {
+        Ok(base) => Some(base),
+        Err(error) => {
+            log::warn!(
+                "failed to derive managed worktree base for {}: {error:#}",
+                anchor_path.display()
+            );
+            None
+        }
+    }
+}
+
 fn worktree_context_for_repository(
     project: &Project,
     repository: Option<Entity<Repository>>,
@@ -234,10 +253,8 @@ fn worktree_context_for_repository(
         .unwrap_or(snapshot.work_directory_abs_path.as_ref())
         .to_path_buf();
     let path_style = snapshot.path_style;
-    let worktree_setting = ProjectSettings::get_global(cx)
-        .git
-        .worktree_directory
-        .clone();
+    let worktree_setting =
+        ProjectSettings::worktree_directory_for_repo(project, &anchor_path, cx);
 
     Ok((
         repository,
@@ -788,7 +805,11 @@ pub fn ensure_task_worktree_with_options(
                 if actual_sha.as_deref() != Some(expected_sha.as_str()) {
                     if !path_exists {
                         let remove_task = repository.update(cx, |repository, _| {
-                            repository.remove_worktree(worktree_path.clone(), true)
+                            repository.remove_worktree_with_managed_base(
+                                worktree_path.clone(),
+                                true,
+                                Some(base_dir.clone()),
+                            )
                         });
                         remove_task.await.log_err();
                     }
@@ -813,7 +834,11 @@ pub fn ensure_task_worktree_with_options(
             Err(e) => {
                 if !path_exists {
                     let remove_task = repository.update(cx, |repository, _| {
-                        repository.remove_worktree(worktree_path.clone(), true)
+                        repository.remove_worktree_with_managed_base(
+                            worktree_path.clone(),
+                            true,
+                            Some(base_dir.clone()),
+                        )
                     });
                     remove_task.await.log_err();
                 }
@@ -831,7 +856,11 @@ pub fn ensure_task_worktree_with_options(
         if !identity_paths_match(&containing_root, &worktree_path, path_style) {
             if !path_exists {
                 let remove_task = repository.update(cx, |repository, _| {
-                    repository.remove_worktree(worktree_path.clone(), true)
+                    repository.remove_worktree_with_managed_base(
+                        worktree_path.clone(),
+                        true,
+                        Some(base_dir.clone()),
+                    )
                 });
                 remove_task.await.log_err();
             }
@@ -840,7 +869,9 @@ pub fn ensure_task_worktree_with_options(
                 "git worktree collision: task worktree '{}' is inside the open worktree '{}'; \
                  no open worktree may contain the task worktree directory. Open the project at the \
                  repository roots (multi-root project layout) or relocate git.worktree_directory \
-                 so task worktrees are created outside every open worktree",
+                 so task worktrees are created outside every open worktree. \
+                 git.worktree_directory must be a relative path and may be set in user or \
+                 project .zed/settings.json",
                 worktree_path.display(),
                 containing_root.display()
             );
@@ -1598,14 +1629,20 @@ async fn remove_worktree_from_git_and_fs(
     file_system: &Arc<dyn Fs>,
     worktree_path: &Path,
     anchor_path: &Path,
+    managed_base: Option<PathBuf>,
     force: bool,
     description: &str,
     cx: &mut AsyncApp,
 ) -> Result<()> {
     let mut git_remove_result = Ok(());
     for attempt in 0..MAX_REMOVAL_ATTEMPTS {
+        let managed_base = managed_base.clone();
         let remove_task = repository.update(cx, |repository, _| {
-            repository.remove_worktree(worktree_path.to_path_buf(), force)
+            repository.remove_worktree_with_managed_base(
+                worktree_path.to_path_buf(),
+                force,
+                managed_base,
+            )
         });
         let result = match remove_task.await {
             Ok(inner_result) => inner_result,
@@ -1807,11 +1844,15 @@ async fn release_stale_task_worktree(
             }
 
             if file_system.is_dir(stale_path).await {
+                let managed_base = project.read_with(cx, |project, cx| {
+                    derive_managed_worktree_base(project, anchor_path, cx)
+                });
                 remove_worktree_from_git_and_fs(
                     repository,
                     file_system,
                     stale_path,
                     anchor_path,
+                    managed_base,
                     true,
                     "stale worktree",
                     cx,
@@ -3058,6 +3099,9 @@ fn remove_task_worktree_internal(
             })??;
         let worktree_path =
             task_worktree_path(&anchor_path, &worktree_setting, path_style, &task_id)?;
+        let managed_base = project.read_with(cx, |project, cx| {
+            derive_managed_worktree_base(project, &anchor_path, cx)
+        });
 
         let worktree_id = project.read_with(cx, |project, cx| {
             project
@@ -3095,6 +3139,7 @@ fn remove_task_worktree_internal(
                 &file_system,
                 &worktree_path,
                 &anchor_path,
+                managed_base,
                 force,
                 "task worktree",
                 cx,
@@ -5004,6 +5049,7 @@ pub fn goal_has_active_tasks(goal_id: &str) -> bool {
 /// still uses. Best-effort: failures are logged and branch deletion still
 /// runs afterwards. The main worktree is never removed.
 async fn unpin_branches_by_removing_worktrees(
+    project: &Entity<Project>,
     repository: &Entity<Repository>,
     file_system: &Arc<dyn Fs>,
     anchor_path: &Path,
@@ -5071,11 +5117,15 @@ async fn unpin_branches_by_removing_worktrees(
             "Removing worktree {} that pins branch {branch_name}",
             worktree_path.display()
         );
+        let managed_base = project.read_with(cx, |project, cx| {
+            derive_managed_worktree_base(project, anchor_path, cx)
+        });
         if let Err(err) = remove_worktree_from_git_and_fs(
             repository,
             file_system,
             &worktree_path,
             anchor_path,
+            managed_base,
             true,
             "graduation branch unpin",
             cx,
@@ -5175,6 +5225,7 @@ pub fn cleanup_graduated_goal(
         // branch about to be deleted before attempting the deletion itself.
         if !branches_to_delete.is_empty() {
             unpin_branches_by_removing_worktrees(
+                &project,
                 &repository,
                 &file_system,
                 &anchor_path,
@@ -5339,7 +5390,7 @@ mod tests {
     use language_model::LanguageModelRegistry;
     use project::project_settings::ProjectSettings;
     use serde_json::json;
-    use settings::SettingsStore;
+    use settings::{Settings as _, SettingsStore};
     use util::path;
 
     fn init_test(cx: &mut TestAppContext) {
@@ -6081,6 +6132,11 @@ mod tests {
             "error must recommend a fix, got: {message}"
         );
         assert!(
+            message.contains("relative path")
+                && message.contains("user or project .zed/settings.json"),
+            "error must explain the relative path and settings location, got: {message}"
+        );
+        assert!(
             !fs.is_dir(&expected_worktree_path).await,
             "created git worktree must be removed on collision"
         );
@@ -6088,6 +6144,102 @@ mod tests {
             task_worktree_path_for_id(&task.id).is_none(),
             "collision must unregister the task worktree"
         );
+    }
+
+    /// A project-local `git.worktree_directory` in the umbrella root resolving
+    /// outside the umbrella root places task worktrees under the local base.
+    #[gpui::test]
+    async fn test_task_worktree_honors_project_local_worktree_directory(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/root/umbrella"),
+            json!({
+                ".git": { "HEAD": "ref: refs/heads/main\n" },
+                ".zed": { "settings.json": r#"{ "git": { "worktree_directory": "../local-worktrees" } }"# },
+                "nested": { ".git": { "HEAD": "ref: refs/heads/main\n" } },
+            }),
+        )
+        .await;
+
+        for repo in ["umbrella", "umbrella/nested"] {
+            let dot_git = PathBuf::from(format!("/root/{repo}/.git"));
+            let sha = format!("{repo}-sha");
+            fs.with_git_state(&dot_git, true, |state| {
+                state.refs.insert("refs/heads/main".into(), sha.clone());
+                state.refs.insert("HEAD".into(), sha.clone());
+                state.branches.insert("main".into());
+            })
+            .unwrap();
+        }
+
+        let project = Project::test(fs.clone(), [path!("/root/umbrella").as_ref()], cx).await;
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        cx.run_until_parked();
+
+        let umbrella = PathBuf::from(path!("/root/umbrella"));
+        let task = multi_repo_task("TASK-LOCAL-BASE", AgentTaskStatus::Ready);
+        let worktree_path = cx
+            .update(|cx| {
+                ensure_task_worktree_with_policy(
+                    project.clone(),
+                    &task,
+                    None,
+                    None,
+                    None,
+                    Some(umbrella),
+                    cx,
+                )
+            })
+            .await
+            .expect("project-local worktree_directory should move the task worktree outside the umbrella");
+
+        let local_base = PathBuf::from(path!("/root/local-worktrees/umbrella"));
+        assert!(
+            worktree_path.starts_with(&local_base),
+            "task worktree {worktree_path:?} must be under the local base {local_base:?}"
+        );
+        assert!(fs.is_dir(&worktree_path).await);
+    }
+
+    /// Without a project-local setting, task worktrees keep the default
+    /// `../worktrees/<repo>` layout.
+    #[gpui::test]
+    async fn test_task_worktree_default_worktree_directory_regression(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = insert_multi_repo_project(&fs, cx).await;
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        cx.run_until_parked();
+
+        let task = multi_repo_task("TASK-DEFAULT-BASE", AgentTaskStatus::Ready);
+        let worktree_path = cx
+            .update(|cx| {
+                ensure_task_worktree_with_policy(
+                    project.clone(),
+                    &task,
+                    None,
+                    None,
+                    None,
+                    Some(multi_repo_umbrella_path().join("repo_a")),
+                    cx,
+                )
+            })
+            .await
+            .expect("default worktree directory should create the task worktree");
+
+        let default_base = PathBuf::from(path!("/root/proj/worktrees/repo_a"));
+        assert!(
+            worktree_path.starts_with(&default_base),
+            "task worktree {worktree_path:?} must stay under the default base {default_base:?}"
+        );
+        assert!(fs.is_dir(&worktree_path).await);
     }
 
     #[gpui::test]
