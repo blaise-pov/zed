@@ -141,9 +141,7 @@ pub(crate) fn repository_for_worktree_path(
     }
     project.repositories(cx).values().find_map(|repository| {
         let snapshot = repository.read(cx).snapshot();
-        let anchor_path = snapshot
-            .main_worktree_abs_path()
-            .unwrap_or(snapshot.work_directory_abs_path.as_ref());
+        let anchor_path = snapshot.linked_worktree_anchor_path();
         let worktree_setting =
             ProjectSettings::worktree_directory_for_repo(project, anchor_path, cx);
         let base =
@@ -248,10 +246,7 @@ fn worktree_context_for_repository(
     // Anchor the worktrees directory at the main checkout, mirroring
     // `Repository::path_for_new_linked_worktree`, so the base directory does
     // not depend on which linked worktree happens to be open.
-    let anchor_path = snapshot
-        .main_worktree_abs_path()
-        .unwrap_or(snapshot.work_directory_abs_path.as_ref())
-        .to_path_buf();
+    let anchor_path = snapshot.linked_worktree_anchor_path().to_path_buf();
     let path_style = snapshot.path_style;
     let worktree_setting =
         ProjectSettings::worktree_directory_for_repo(project, &anchor_path, cx);
@@ -3219,10 +3214,14 @@ pub fn remove_orphan_worktree(
                     ),
                 })
             })??;
+        let managed_base = project.read_with(cx, |project, cx| {
+            derive_managed_worktree_base(project, &anchor_path, cx)
+        });
 
         if file_system.is_dir(&path).await {
+            let managed_base = managed_base.clone();
             let remove_task = repository.update(cx, |repository, _| {
-                repository.remove_worktree(path.clone(), true)
+                repository.remove_worktree_with_managed_base(path.clone(), true, managed_base)
             });
             let git_remove_result = match remove_task.await {
                 Ok(inner_result) => inner_result,
