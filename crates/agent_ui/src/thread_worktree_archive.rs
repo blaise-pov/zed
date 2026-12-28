@@ -80,16 +80,24 @@ fn archived_worktree_ref_name(id: i64) -> String {
 
 /// Resolves the Zed-managed worktrees base directory for a given repo.
 ///
-/// This intentionally reads the *global* `git.worktree_directory` setting
-/// rather than any project-local override, because Zed always uses the
-/// global value when creating worktrees and the archive check must match.
+/// Worktree creation resolves `git.worktree_directory` from project-local
+/// settings first, falling back to the global value. The archive base must
+/// match creation, so when an owning project is available it resolves
+/// through [`ProjectSettings::worktree_directory_for_repo`]. Without one,
+/// it falls back to the global setting.
 fn worktrees_base_for_repo(
     main_repo_path: &Path,
     path_style: PathStyle,
+    project: Option<&Entity<Project>>,
     cx: &App,
 ) -> Option<PathBuf> {
-    let setting = &ProjectSettings::get_global(cx).git.worktree_directory;
-    worktrees_directory_for_repo(main_repo_path, setting, path_style).log_err()
+    let setting = match project {
+        Some(project) => {
+            ProjectSettings::worktree_directory_for_repo(&project.read(cx), main_repo_path, cx)
+        }
+        None => ProjectSettings::get_global(cx).git.worktree_directory.clone(),
+    };
+    worktrees_directory_for_repo(main_repo_path, &setting, path_style).log_err()
 }
 
 /// Builds a [`RootPlan`] for archiving the git worktree at `path`.
@@ -175,7 +183,27 @@ pub fn build_root_plan(
     // Only archive worktrees that live inside the Zed-managed worktrees
     // directory (configured via `git.worktree_directory`). Worktrees the
     // user created outside that directory should be left untouched.
-    let worktrees_base = worktrees_base_for_repo(&main_repo_path, linked_snapshot.path_style, cx)?;
+    let owning_project = workspaces
+        .iter()
+        .map(|workspace| workspace.read(cx).project().clone())
+        .find(|project| {
+            matches_target_connection(project, cx)
+                && project
+                    .read(cx)
+                    .repositories(cx)
+                    .values()
+                    .any(|repo| {
+                        let snapshot = repo.read(cx).snapshot();
+                        snapshot.is_linked_worktree()
+                            && snapshot.work_directory_abs_path.as_ref() == path.as_path()
+                    })
+        });
+    let worktrees_base = worktrees_base_for_repo(
+        &main_repo_path,
+        linked_snapshot.path_style,
+        owning_project.as_ref(),
+        cx,
+    )?;
     if !path.starts_with(&worktrees_base) {
         return None;
     }
@@ -1364,6 +1392,118 @@ mod tests {
                 plan.is_none(),
                 "build_root_plan should return None for a worktree outside \
                  the custom worktree_directory, even if it would match the default",
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_build_root_plan_with_project_local_worktree_directory(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            "/project",
+            json!({
+                ".git": {},
+                ".zed": {
+                    "settings.json": r#"{ "git": { "worktree_directory": "../local-worktrees" } }"#
+                },
+                "src": { "main.rs": "fn main() {}" }
+            }),
+        )
+        .await;
+        fs.set_branch_name(Path::new("/project/.git"), Some("main"));
+        fs.insert_branches(Path::new("/project/.git"), &["main", "feature", "feature2"]);
+
+        // Worktree inside the project-local managed directory.
+        fs.add_linked_worktree_for_repo(
+            Path::new("/project/.git"),
+            true,
+            GitWorktree {
+                path: PathBuf::from("/local-worktrees/project/feature/project"),
+                ref_name: Some("refs/heads/feature".into()),
+                sha: "abc123".into(),
+                is_main: false,
+                is_bare: false,
+            },
+        )
+        .await;
+        record_zed_created_worktree(
+            &fs,
+            Path::new("/local-worktrees/project/feature/project"),
+            cx,
+        )
+        .await;
+
+        // Worktree at the default `../worktrees` location, which the
+        // project-local setting overrides. Recorded as Zed-created so the
+        // directory check, not the registry, is what excludes it.
+        fs.add_linked_worktree_for_repo(
+            Path::new("/project/.git"),
+            true,
+            GitWorktree {
+                path: PathBuf::from("/worktrees/project/feature2/project"),
+                ref_name: Some("refs/heads/feature2".into()),
+                sha: "def456".into(),
+                is_main: false,
+                is_bare: false,
+            },
+        )
+        .await;
+        record_zed_created_worktree(&fs, Path::new("/worktrees/project/feature2/project"), cx)
+            .await;
+
+        let project = Project::test(
+            fs.clone(),
+            [
+                Path::new("/project"),
+                Path::new("/local-worktrees/project/feature/project"),
+                Path::new("/worktrees/project/feature2/project"),
+            ],
+            cx,
+        )
+        .await;
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+
+        let multi_workspace =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace
+            .read_with(cx, |mw, _cx| mw.workspace().clone())
+            .unwrap();
+
+        cx.run_until_parked();
+
+        workspace.read_with(cx, |_workspace, cx| {
+            // Worktree inside the project-local managed directory SHOULD be
+            // archivable.
+            let plan = build_root_plan(
+                Path::new("/local-worktrees/project/feature/project"),
+                None,
+                std::slice::from_ref(&workspace),
+                cx,
+            );
+            assert!(
+                plan.is_some(),
+                "build_root_plan should return Some for a worktree inside \
+                 the project-local worktree_directory",
+            );
+
+            // Worktree at the default location SHOULD NOT be archivable
+            // because the project-local setting points elsewhere.
+            let plan = build_root_plan(
+                Path::new("/worktrees/project/feature2/project"),
+                None,
+                std::slice::from_ref(&workspace),
+                cx,
+            );
+            assert!(
+                plan.is_none(),
+                "build_root_plan should return None for a worktree at the \
+                 default location when a project-local worktree_directory is set",
             );
         });
     }
