@@ -541,6 +541,11 @@ pub struct AgentSettings {
     pub favorite_models: Vec<LanguageModelSelection>,
     pub default_profile: AgentProfileId,
     pub profiles: IndexMap<AgentProfileId, AgentProfileSettings>,
+    /// Whether agent profiles defined in subdirectory settings files are also
+    /// visible at the worktree root.
+    ///
+    /// Default: false
+    pub include_subdirectory_profiles: bool,
     pub nested_sub_agents: NestedSubAgentsSettings,
 
     pub notify_when_agent_waiting: NotifyWhenAgentWaiting,
@@ -1338,6 +1343,40 @@ pub fn expand_model_selection(selection: LanguageModelSelection) -> LanguageMode
 
 impl Settings for AgentSettings {
     fn from_settings(content: &settings::SettingsContent) -> Self {
+        let settings = Self::from_settings_without_subtree_locals(content);
+        settings.validate_profiles();
+        settings
+    }
+
+    fn from_settings_with_subtree_locals(
+        content: &settings::SettingsContent,
+        subtree_locals: &[&settings::SettingsContent],
+    ) -> Self {
+        let mut settings = Self::from_settings_without_subtree_locals(content);
+        if settings.include_subdirectory_profiles {
+            for subtree_local in subtree_locals {
+                let Some(profiles) = subtree_local
+                    .agent
+                    .as_ref()
+                    .and_then(|agent| agent.profiles.as_ref())
+                else {
+                    continue;
+                };
+                for (id, profile) in profiles {
+                    settings
+                        .profiles
+                        .entry(AgentProfileId(id.clone()))
+                        .or_insert_with(|| profile.clone().into());
+                }
+            }
+        }
+        settings.validate_profiles();
+        settings
+    }
+}
+
+impl AgentSettings {
+    fn from_settings_without_subtree_locals(content: &settings::SettingsContent) -> Self {
         let agent = content.agent.clone().unwrap();
         let threads_sidebar = agent.threads_sidebar.unwrap();
 
@@ -1348,9 +1387,6 @@ impl Settings for AgentSettings {
             .into_iter()
             .map(|(key, val)| (AgentProfileId(key), val.into()))
             .collect();
-        for error in agent_graph::validate_profiles(&profiles) {
-            log::warn!("agent profile configuration error: {error}");
-        }
 
         Self {
             enabled: agent.enabled.unwrap(),
@@ -1412,6 +1448,7 @@ impl Settings for AgentSettings {
                 .collect(),
             default_profile: AgentProfileId(agent.default_profile.unwrap()),
             profiles,
+            include_subdirectory_profiles: agent.include_subdirectory_profiles.unwrap_or(false),
             nested_sub_agents: NestedSubAgentsSettings::from_content(
                 agent.nested_sub_agents.as_ref(),
             ),
@@ -1492,6 +1529,12 @@ impl Settings for AgentSettings {
             task_worktree_retention_timeout_seconds: clamp_task_worktree_retention_timeout_seconds(
                 agent.task_worktree_retention_timeout_seconds,
             ),
+        }
+    }
+
+    fn validate_profiles(&self) {
+        for error in agent_graph::validate_profiles(&self.profiles) {
+            log::warn!("agent profile configuration error: {error}");
         }
     }
 }

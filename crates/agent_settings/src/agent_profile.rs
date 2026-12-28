@@ -1696,4 +1696,176 @@ mod tests {
             vec![config_prompts, worktree_path.join(".zed").join("prompts"),]
         );
     }
+
+    fn register_agent_settings(cx: &mut gpui::App) {
+        let store = SettingsStore::test(cx);
+        cx.set_global(store);
+        project::DisableAiSettings::register(cx);
+        AgentSettings::register(cx);
+    }
+
+    fn set_root_local_settings(cx: &mut gpui::App, json: &str) {
+        use gpui::UpdateGlobal as _;
+        use settings::{LocalSettingsKind, LocalSettingsPath, WorktreeId};
+
+        SettingsStore::update_global(cx, |store, cx| {
+            store
+                .set_local_settings(
+                    WorktreeId::from_usize(1),
+                    LocalSettingsPath::InWorktree(Arc::from(
+                        util::rel_path::RelPath::from_unix_str("").unwrap(),
+                    )),
+                    LocalSettingsKind::Settings,
+                    Some(json),
+                    cx,
+                )
+                .unwrap();
+        });
+    }
+
+    fn set_subdirectory_local_settings(cx: &mut gpui::App, path: &str, json: &str) {
+        use gpui::UpdateGlobal as _;
+        use settings::{LocalSettingsKind, LocalSettingsPath, WorktreeId};
+
+        SettingsStore::update_global(cx, |store, cx| {
+            store
+                .set_local_settings(
+                    WorktreeId::from_usize(1),
+                    LocalSettingsPath::InWorktree(Arc::from(
+                        util::rel_path::RelPath::from_unix_str(path).unwrap(),
+                    )),
+                    LocalSettingsKind::Settings,
+                    Some(json),
+                    cx,
+                )
+                .unwrap();
+        });
+    }
+
+    fn root_location(cx: &gpui::App) -> &AgentSettings {
+        AgentSettings::get(
+            Some(SettingsLocation {
+                worktree_id: settings::WorktreeId::from_usize(1),
+                path: &util::rel_path::RelPath::empty(),
+            }),
+            cx,
+        )
+    }
+
+    #[gpui::test]
+    fn test_matrix_include_subdirectory_profiles(cx: &mut gpui::App) {
+        // Matrix over flag on/off, id conflict, and global isolation.
+        // Case A: flag on, both profiles visible, graph valid.
+        {
+            register_agent_settings(cx);
+            set_root_local_settings(
+                cx,
+                r#"{
+                    "agent": {
+                        "include_subdirectory_profiles": true,
+                        "profiles": {
+                            "orchestrator": {
+                                "name": "Orchestrator",
+                                "delegation": { "allowed": ["backend"] }
+                            }
+                        }
+                    }
+                }"#,
+            );
+            set_subdirectory_local_settings(
+                cx,
+                "backend",
+                r#"{ "agent": { "profiles": { "backend": { "name": "Backend" } } } }"#,
+            );
+
+            let settings = root_location(cx);
+            let orchestrator = AgentProfileId("orchestrator".into());
+            let backend = AgentProfileId("backend".into());
+            assert!(settings.profiles.contains_key(&orchestrator));
+            assert!(settings.profiles.contains_key(&backend));
+            assert!(crate::validate_profiles(&settings.profiles).is_empty());
+            assert_eq!(settings.profiles[&backend].name, "Backend");
+            assert_eq!(
+                settings.profiles[&backend].origin,
+                ProfileOrigin::Project {
+                    worktree_id: settings::WorktreeId::from_usize(1),
+                    path: Arc::from(
+                        util::rel_path::RelPath::from_unix_str("backend/.zed/settings.json")
+                            .unwrap()
+                    ),
+                }
+            );
+            // Global location is unchanged by the merge.
+            let global = AgentSettings::get(None, cx);
+            assert!(!global.profiles.contains_key(&backend));
+        }
+
+        // Case B: flag absent everywhere -> only root profiles visible.
+        {
+            register_agent_settings(cx);
+            set_root_local_settings(
+                cx,
+                r#"{
+                    "agent": {
+                        "profiles": {
+                            "orchestrator": {
+                                "name": "Orchestrator",
+                                "delegation": { "allowed": ["backend"] }
+                            }
+                        }
+                    }
+                }"#,
+            );
+            set_subdirectory_local_settings(
+                cx,
+                "backend",
+                r#"{ "agent": { "profiles": { "backend": { "name": "Backend" } } } }"#,
+            );
+
+            let settings = root_location(cx);
+            assert!(
+                settings
+                    .profiles
+                    .contains_key(&AgentProfileId("orchestrator".into()))
+            );
+            assert!(
+                !settings
+                    .profiles
+                    .contains_key(&AgentProfileId("backend".into()))
+            );
+            assert!(!settings.include_subdirectory_profiles);
+        }
+
+        // Case C: flag on, id conflict -> root name wins.
+        {
+            register_agent_settings(cx);
+            set_root_local_settings(
+                cx,
+                r#"{
+                    "agent": {
+                        "include_subdirectory_profiles": true,
+                        "profiles": { "backend": { "name": "Root Backend" } }
+                    }
+                }"#,
+            );
+            set_subdirectory_local_settings(
+                cx,
+                "backend",
+                r#"{ "agent": { "profiles": { "backend": { "name": "Sub Backend" } } } }"#,
+            );
+
+            let settings = root_location(cx);
+            let backend = AgentProfileId("backend".into());
+            assert_eq!(settings.profiles[&backend].name, "Root Backend");
+            assert_eq!(
+                settings.profiles[&backend].origin,
+                ProfileOrigin::Project {
+                    worktree_id: settings::WorktreeId::from_usize(1),
+                    path: Arc::from(
+                        util::rel_path::RelPath::from_unix_str(".zed/settings.json").unwrap()
+                    ),
+                }
+            );
+        }
+    }
 }

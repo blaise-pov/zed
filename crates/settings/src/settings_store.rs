@@ -82,6 +82,21 @@ pub trait Settings: 'static + Send + Sync + Sized {
     /// and you should add a default to default.json for documentation.
     fn from_settings(content: &SettingsContent) -> Self;
 
+    /// Read the value of a local setting, given the merged settings content
+    /// and the local settings contents from strict subdirectories of the
+    /// location being computed.
+    ///
+    /// `subtree_locals` contains local settings contents from strict
+    /// subdirectories of the location, in the same worktree and in
+    /// [`BTreeMap`] path order, so ancestors before descendants.
+    fn from_settings_with_subtree_locals(
+        content: &SettingsContent,
+        subtree_locals: &[&SettingsContent],
+    ) -> Self {
+        let _ = subtree_locals;
+        Self::from_settings(content)
+    }
+
     #[track_caller]
     fn register(cx: &mut App)
     where
@@ -272,6 +287,12 @@ pub trait AnySettingValue: 'static + Send + Sync {
     fn setting_type_name(&self) -> &'static str;
 
     fn from_settings(&self, s: &SettingsContent) -> Box<dyn Any>;
+
+    fn from_settings_with_subtree_locals(
+        &self,
+        s: &SettingsContent,
+        subtree_locals: &[&SettingsContent],
+    ) -> Box<dyn Any>;
 
     fn value_for_path(&self, path: Option<SettingsLocation>) -> &dyn Any;
     fn all_local_values(&self) -> Vec<(WorktreeId, Arc<RelPath>, &dyn Any)>;
@@ -1540,15 +1561,37 @@ impl SettingsStore {
             project_settings_stack.push(merged_local_settings);
 
             // If a local settings file changed, then avoid recomputing local
-            // settings for any path outside of that directory.
+            // settings for any path outside of that directory. Also recompute
+            // entries when the changed path is a descendant of this entry's path.
             if changed_local_path.is_some_and(|(changed_root_id, changed_local_path)| {
-                *root_id != changed_root_id || !directory_path.starts_with(changed_local_path)
+                *root_id != changed_root_id
+                    || (!directory_path.starts_with(changed_local_path)
+                        && !changed_local_path.starts_with(directory_path))
             }) {
                 continue;
             }
 
+            // Collect local settings contents from strict subdirectories of this
+            // entry, in the same worktree. Descendants sort after their ancestor
+            // in the `BTreeMap`, so they appear right after this entry.
+            let subtree_locals: Vec<&SettingsContent> = self
+                .local_settings
+                .iter()
+                .skip_while(|((entry_root_id, path), _)| {
+                    *entry_root_id != *root_id || path.as_ref() != directory_path.as_ref()
+                })
+                .skip(1)
+                .take_while(|((entry_root_id, path), _)| {
+                    *entry_root_id == *root_id && path.starts_with(directory_path)
+                })
+                .map(|(_, content)| content)
+                .collect();
+
             for setting_value in self.setting_values.values_mut() {
-                let value = setting_value.from_settings(&project_settings_stack.last().unwrap());
+                let value = setting_value.from_settings_with_subtree_locals(
+                    &project_settings_stack.last().unwrap(),
+                    &subtree_locals,
+                );
                 setting_value.set_local_value(*root_id, directory_path.clone(), value);
             }
         }
@@ -1704,6 +1747,14 @@ impl<T: Settings> AnySettingValue for SettingValue<T> {
         Box::new(T::from_settings(s)) as _
     }
 
+    fn from_settings_with_subtree_locals(
+        &self,
+        s: &SettingsContent,
+        subtree_locals: &[&SettingsContent],
+    ) -> Box<dyn Any> {
+        Box::new(T::from_settings_with_subtree_locals(s, subtree_locals)) as _
+    }
+
     fn setting_type_name(&self) -> &'static str {
         type_name::<T>()
     }
@@ -1773,6 +1824,34 @@ mod tests {
         fn from_settings(content: &SettingsContent) -> Self {
             AutoUpdateSetting {
                 auto_update: content.auto_update.unwrap(),
+            }
+        }
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct SubtreeLocalsSetting {
+        context_server_timeout: Option<u64>,
+        subtree_timeouts: Vec<Option<u64>>,
+    }
+
+    impl Settings for SubtreeLocalsSetting {
+        fn from_settings(content: &SettingsContent) -> Self {
+            Self {
+                context_server_timeout: content.project.context_server_timeout,
+                subtree_timeouts: Vec::new(),
+            }
+        }
+
+        fn from_settings_with_subtree_locals(
+            content: &SettingsContent,
+            subtree_locals: &[&SettingsContent],
+        ) -> Self {
+            Self {
+                context_server_timeout: content.project.context_server_timeout,
+                subtree_timeouts: subtree_locals
+                    .iter()
+                    .map(|local| local.project.context_server_timeout)
+                    .collect(),
             }
         }
     }
@@ -3508,5 +3587,96 @@ mod tests {
 
         assert!(user_schema_str.contains("\"auto_update\""));
         assert!(!project_schema_str.contains("\"auto_update\""));
+    }
+
+    #[gpui::test]
+    fn test_local_settings_receive_subtree_locals(cx: &mut App) {
+        let mut store = SettingsStore::test(cx);
+        store.register_setting::<SubtreeLocalsSetting>();
+
+        store
+            .set_local_settings(
+                WorktreeId::from_usize(1),
+                LocalSettingsPath::InWorktree(rel_path("backend").into()),
+                LocalSettingsKind::Settings,
+                Some(r#"{ "context_server_timeout": 11 }"#),
+                cx,
+            )
+            .unwrap();
+        store
+            .set_local_settings(
+                WorktreeId::from_usize(1),
+                LocalSettingsPath::InWorktree(rel_path("backend/nested").into()),
+                LocalSettingsKind::Settings,
+                Some(r#"{ "context_server_timeout": 22 }"#),
+                cx,
+            )
+            .unwrap();
+
+        let root_value = store.get::<SubtreeLocalsSetting>(Some(SettingsLocation {
+            worktree_id: WorktreeId::from_usize(1),
+            path: rel_path("backend"),
+        }));
+        assert_eq!(root_value.context_server_timeout, Some(11));
+        assert_eq!(root_value.subtree_timeouts, vec![Some(22)]);
+
+        let nested_value = store.get::<SubtreeLocalsSetting>(Some(SettingsLocation {
+            worktree_id: WorktreeId::from_usize(1),
+            path: rel_path("backend/nested"),
+        }));
+        assert_eq!(nested_value.context_server_timeout, Some(22));
+        assert_eq!(nested_value.subtree_timeouts, Vec::<Option<u64>>::new());
+    }
+
+    #[gpui::test]
+    fn test_root_recomputes_when_descendant_file_changes(cx: &mut App) {
+        let mut store = SettingsStore::test(cx);
+        store.register_setting::<SubtreeLocalsSetting>();
+
+        store
+            .set_local_settings(
+                WorktreeId::from_usize(1),
+                LocalSettingsPath::InWorktree(rel_path("backend").into()),
+                LocalSettingsKind::Settings,
+                Some(r#"{ "context_server_timeout": 11 }"#),
+                cx,
+            )
+            .unwrap();
+        store
+            .set_local_settings(
+                WorktreeId::from_usize(1),
+                LocalSettingsPath::InWorktree(rel_path("backend/nested").into()),
+                LocalSettingsKind::Settings,
+                Some(r#"{ "context_server_timeout": 22 }"#),
+                cx,
+            )
+            .unwrap();
+
+        let root_location = Some(SettingsLocation {
+            worktree_id: WorktreeId::from_usize(1),
+            path: rel_path("backend"),
+        });
+        assert_eq!(
+            store
+                .get::<SubtreeLocalsSetting>(root_location)
+                .subtree_timeouts,
+            vec![Some(22)]
+        );
+
+        // Update the descendant file. The root entry must recompute using the
+        // changed-local path skip condition.
+        store
+            .set_local_settings(
+                WorktreeId::from_usize(1),
+                LocalSettingsPath::InWorktree(rel_path("backend/nested").into()),
+                LocalSettingsKind::Settings,
+                Some(r#"{ "context_server_timeout": 33 }"#),
+                cx,
+            )
+            .unwrap();
+
+        let root_value = store.get::<SubtreeLocalsSetting>(root_location);
+        assert_eq!(root_value.context_server_timeout, Some(11));
+        assert_eq!(root_value.subtree_timeouts, vec![Some(33)]);
     }
 }

@@ -8171,6 +8171,15 @@ impl ToolCallEventStream {
         (stream, receiver)
     }
 
+    /// Attaches a project to a test stream so project-scoped settings lookups
+    /// resolve against the project's worktree root, as they do for a real
+    /// tool call.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_project(mut self, project: Entity<Project>) -> Self {
+        self.project = Some(project);
+        self
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn test_with_task_worktree(task_worktree: PathBuf) -> (Self, ToolCallEventStreamReceiver) {
         let (mut stream, receiver) = Self::test();

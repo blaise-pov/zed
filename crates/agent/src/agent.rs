@@ -3811,23 +3811,76 @@ impl PathChoice {
             Some(value) => Self::Value(resolve_path_against_project(value, project, cx)),
         }
     }
+
+    /// Builds a choice for a profile setting, resolving relative paths against
+    /// the profile origin directory when the origin is in a subdirectory of a
+    /// worktree, and otherwise against the first visible worktree.
+    ///
+    /// `working_dir` `.` means the origin directory for a subdirectory origin
+    /// and escapes otherwise. `task_worktree_repo` `.` always escapes.
+    pub(crate) fn from_configured_with_origin(
+        value: Option<&str>,
+        project: Option<&Entity<Project>>,
+        origin: Option<&agent_settings::ProfileOrigin>,
+        is_working_dir: bool,
+        cx: &App,
+    ) -> Self {
+        let origin_base = origin.and_then(|origin| profile_origin_dir(origin, project, cx));
+        match value {
+            None => Self::Unset,
+            Some(".") => match (&origin_base, is_working_dir) {
+                (Some(origin_dir), true) => Self::Value(origin_dir.clone()),
+                _ => Self::Escape,
+            },
+            Some(value) => {
+                let base_dir = origin_base.or_else(|| first_visible_worktree_dir(project, cx));
+                Self::Value(resolve_path_against_base_dir(value, base_dir))
+            }
+        }
+    }
 }
 
-/// Resolves a configured path against the first visible worktree when it is
-/// relative.
-pub(crate) fn resolve_path_against_project(
-    value: &str,
+/// Returns the profile origin directory for an origin inside a worktree
+/// subdirectory, or `None` for global, root-level, or unresolvable origins.
+///
+/// `path` points at the settings file (for example
+/// `backend/.zed/settings.json`); the origin directory drops the `.zed`
+/// directory and its settings file.
+fn profile_origin_dir(
+    origin: &agent_settings::ProfileOrigin,
     project: Option<&Entity<Project>>,
     cx: &App,
-) -> PathBuf {
-    let base_dir = project.and_then(|project| {
+) -> Option<PathBuf> {
+    let agent_settings::ProfileOrigin::Project { worktree_id, path } = origin else {
+        return None;
+    };
+    let dir = path.parent()?.parent()?;
+    if dir.is_empty() {
+        return None;
+    }
+    let worktree_abs = project.and_then(|project| {
+        project.read_with(cx, |project, cx| {
+            project
+                .worktree_for_id(*worktree_id, cx)
+                .map(|worktree| worktree.read(cx).abs_path().to_path_buf())
+        })
+    })?;
+    let base = worktree_abs.join(dir.as_std_path());
+    Some(util::paths::normalize_lexically(&base).unwrap_or(base))
+}
+
+fn first_visible_worktree_dir(project: Option<&Entity<Project>>, cx: &App) -> Option<PathBuf> {
+    project.and_then(|project| {
         project.read_with(cx, |project, cx| {
             project
                 .visible_worktrees(cx)
                 .next()
                 .map(|worktree| worktree.read(cx).abs_path().to_path_buf())
         })
-    });
+    })
+}
+
+fn resolve_path_against_base_dir(value: &str, base_dir: Option<PathBuf>) -> PathBuf {
     let path = PathBuf::from(value);
     let path = if path.is_absolute() {
         path
@@ -3837,6 +3890,17 @@ pub(crate) fn resolve_path_against_project(
         path
     };
     util::paths::normalize_lexically(&path).unwrap_or(path)
+}
+
+/// Resolves a configured path against the first visible worktree when it is
+/// relative.
+pub(crate) fn resolve_path_against_project(
+    value: &str,
+    project: Option<&Entity<Project>>,
+    cx: &App,
+) -> PathBuf {
+    let base_dir = first_visible_worktree_dir(project, cx);
+    resolve_path_against_base_dir(value, base_dir)
 }
 
 /// The resolved values frozen on a subagent thread.
@@ -3908,17 +3972,21 @@ pub(crate) fn resolve_subagent_paths(
 ) -> SubagentPaths {
     let profile_settings = child_profile.and_then(|id| settings.profiles.get(id));
     let profile_working_dir = if allow_working_dir {
-        PathChoice::from_configured(
+        PathChoice::from_configured_with_origin(
             profile_settings.and_then(|profile| profile.working_dir.as_deref()),
             project,
+            profile_settings.map(|profile| &profile.origin),
+            true,
             cx,
         )
     } else {
         PathChoice::Unset
     };
-    let profile_repo = PathChoice::from_configured(
+    let profile_repo = PathChoice::from_configured_with_origin(
         profile_settings.and_then(|profile| profile.task_worktree_repo.as_deref()),
         project,
+        profile_settings.map(|profile| &profile.origin),
+        false,
         cx,
     );
 
@@ -13795,6 +13863,427 @@ mod internal_tests {
             assert_eq!(thread.effective_repo(), None);
             assert_eq!(thread.working_dir(), None);
         });
+    }
+
+    #[gpui::test]
+    async fn test_profile_paths_resolve_against_origin_directory(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/root/proj"),
+            json!({
+                "backend": {
+                    ".zed": { "settings.json": "{}" },
+                    "src": {},
+                },
+            }),
+        )
+        .await;
+
+        let project = Project::test(fs.clone(), [path!("/root/proj").as_ref()], cx).await;
+        cx.run_until_parked();
+        let (worktree_id, worktree_abs) = project.read_with(cx, |project, cx| {
+            let worktree = project
+                .visible_worktrees(cx)
+                .next()
+                .expect("project has a root worktree");
+            (
+                worktree.read(cx).id(),
+                worktree.read(cx).abs_path().to_path_buf(),
+            )
+        });
+
+        let subdir_origin = agent_settings::ProfileOrigin::Project {
+            worktree_id,
+            path: RelPath::from_unix_str("backend/.zed/settings.json")
+                .unwrap()
+                .into(),
+        };
+        let root_origin = agent_settings::ProfileOrigin::Project {
+            worktree_id,
+            path: RelPath::from_unix_str(".zed/settings.json").unwrap().into(),
+        };
+
+        let subdir_dot_id = agent_settings::AgentProfileId("subdir_dot".into());
+        let subdir_src_id = agent_settings::AgentProfileId("subdir_src".into());
+        let subdir_repo_rel_id = agent_settings::AgentProfileId("subdir_repo_rel".into());
+        let subdir_repo_dot_id = agent_settings::AgentProfileId("subdir_repo_dot".into());
+        let root_src_id = agent_settings::AgentProfileId("root_src".into());
+
+        let make_profile = |name: &str,
+                            origin: agent_settings::ProfileOrigin,
+                            working_dir: Option<&str>,
+                            task_worktree_repo: Option<&str>| {
+            agent_settings::AgentProfileSettings {
+                name: name.into(),
+                origin,
+                tools: [("read_file", true)]
+                    .into_iter()
+                    .map(|(name, enabled)| (Arc::from(name), enabled))
+                    .collect(),
+                enable_all_context_servers: false,
+                context_servers: collections::IndexMap::default(),
+                default_model: None,
+                custom_prompt_path: None,
+                system_prompt_template: None,
+                description: None,
+                skills: None,
+                delegation: None,
+                tool_permissions: None,
+                permission_mode: None,
+                terminal_wrapper_command: None,
+                task_isolation: agent_settings::TaskIsolation::default(),
+                task_worktree_language_servers: None,
+                task_worktree_repo: task_worktree_repo.map(Into::into),
+                working_dir: working_dir.map(Into::into),
+                private_files_exceptions: Vec::new(),
+            }
+        };
+
+        let settings = cx.update(|cx| {
+            let mut settings = agent_settings::AgentSettings::get_global(cx).clone();
+            settings.profiles.insert(
+                subdir_dot_id.clone(),
+                make_profile("subdir_dot", subdir_origin.clone(), Some("."), None),
+            );
+            settings.profiles.insert(
+                subdir_src_id.clone(),
+                make_profile("subdir_src", subdir_origin.clone(), Some("src"), None),
+            );
+            settings.profiles.insert(
+                subdir_repo_rel_id.clone(),
+                make_profile(
+                    "subdir_repo_rel",
+                    subdir_origin.clone(),
+                    None,
+                    Some("src"),
+                ),
+            );
+            settings.profiles.insert(
+                subdir_repo_dot_id.clone(),
+                make_profile("subdir_repo_dot", subdir_origin.clone(), None, Some(".")),
+            );
+            settings.profiles.insert(
+                root_src_id.clone(),
+                make_profile("root_src", root_origin, Some("src"), None),
+            );
+            agent_settings::AgentSettings::override_global(settings.clone(), cx);
+            settings
+        });
+
+        let resolve = |cx: &TestAppContext, id: &agent_settings::AgentProfileId| {
+            cx.update(|cx| {
+                resolve_subagent_paths(
+                    Some(&project),
+                    &settings,
+                    None,
+                    Some(id),
+                    PathChoice::Unset,
+                    PathChoice::Unset,
+                    true,
+                    cx,
+                )
+            })
+        };
+
+        let backend = worktree_abs.join("backend");
+
+        let paths = resolve(cx, &subdir_dot_id);
+        assert_eq!(
+            paths.working_dir.as_deref(),
+            Some(backend.as_path()),
+            "working_dir '.' must resolve to the origin directory"
+        );
+
+        let paths = resolve(cx, &subdir_src_id);
+        assert_eq!(
+            paths.working_dir.as_deref(),
+            Some(backend.join("src").as_path()),
+            "relative working_dir must resolve against the origin directory"
+        );
+
+        let paths = resolve(cx, &subdir_repo_rel_id);
+        assert_eq!(
+            paths.effective_repo.as_deref(),
+            Some(backend.join("src").as_path()),
+            "relative task_worktree_repo must resolve against the origin directory"
+        );
+
+        let paths = resolve(cx, &subdir_repo_dot_id);
+        assert_eq!(
+            paths.effective_repo, None,
+            "task_worktree_repo '.' must stay an escape, not resolve to the origin"
+        );
+
+        let paths = resolve(cx, &root_src_id);
+        assert_eq!(
+            paths.working_dir.as_deref(),
+            Some(worktree_abs.join("src").as_path()),
+            "root-origin relative working_dir must resolve against the worktree root"
+        );
+    }
+
+    struct SubdirectoryProfileSpawnFixture {
+        fake: Arc<FakeLanguageModelProvider>,
+        agent: Entity<NativeAgent>,
+        project: Entity<Project>,
+        parent_thread: Entity<Thread>,
+        acp_thread: Entity<AcpThread>,
+        worktree_abs: PathBuf,
+        model: language_model::LanguageModel,
+    }
+
+    fn set_worktree_local_settings(
+        cx: &mut TestAppContext,
+        worktree_id: WorktreeId,
+        path: &str,
+        content: &str,
+    ) {
+        use gpui::UpdateGlobal as _;
+        use settings::{LocalSettingsKind, LocalSettingsPath};
+
+        let path: Arc<RelPath> = if path.is_empty() {
+            RelPath::empty_arc()
+        } else {
+            Arc::from(RelPath::from_unix_str(path).unwrap())
+        };
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store
+                    .set_local_settings(
+                        worktree_id,
+                        LocalSettingsPath::InWorktree(path),
+                        LocalSettingsKind::Settings,
+                        Some(content),
+                        cx,
+                    )
+                    .unwrap();
+            });
+        });
+    }
+
+    async fn setup_subdirectory_profile_spawn_fixture(
+        cx: &mut TestAppContext,
+        include_subdirectory_profiles: bool,
+        delegation_allowed: &[&str],
+    ) -> SubdirectoryProfileSpawnFixture {
+        let fake = init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/root/proj"),
+            json!({
+                "backend": { ".zed": { "settings.json": "{}" } },
+            }),
+        )
+        .await;
+
+        let project = Project::test(fs.clone(), [path!("/root/proj").as_ref()], cx).await;
+        cx.run_until_parked();
+        let (worktree_id, worktree_abs) = project.read_with(cx, |project, cx| {
+            let worktree = project
+                .visible_worktrees(cx)
+                .next()
+                .expect("project has a root worktree");
+            (
+                worktree.read(cx).id(),
+                worktree.read(cx).abs_path().to_path_buf(),
+            )
+        });
+        assert_eq!(
+            worktree_id,
+            WorktreeId::from_usize(1),
+            "fresh test project worktree must be id 1"
+        );
+
+        set_worktree_local_settings(
+            cx,
+            worktree_id,
+            "",
+            &json!({
+                "agent": {
+                    "include_subdirectory_profiles": include_subdirectory_profiles,
+                    "profiles": {
+                        "orchestrator": {
+                            "name": "Orchestrator",
+                            "delegation": { "allowed": delegation_allowed },
+                            "tools": { "spawn_agent": true }
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        );
+        set_worktree_local_settings(
+            cx,
+            worktree_id,
+            "backend",
+            &json!({
+                "agent": {
+                    "profiles": {
+                        "backend": {
+                            "name": "Backend",
+                            "tools": { "read_file": true, "edit_file": true },
+                            "working_dir": "."
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        );
+
+        let thread_store = cx.new(|cx| ThreadStore::new(cx));
+        let agent =
+            cx.update(|cx| NativeAgent::new(thread_store, Templates::new(), fs.clone(), cx));
+        let connection = Rc::new(NativeAgentConnection(agent.clone()));
+        let acp_thread = cx
+            .update(|cx| {
+                connection.new_session(project.clone(), PathList::new(&[Path::new("")]), cx)
+            })
+            .await
+            .unwrap();
+        let parent_session_id = acp_thread.read_with(cx, |thread, _| thread.session_id().clone());
+        let parent_thread =
+            cx.update(|cx| native_thread_for_session(&agent, &parent_session_id, cx));
+        let model = fake.model("fake");
+        parent_thread.update(cx, |thread, cx| {
+            thread.set_model(model.clone(), cx);
+            thread.set_profile(agent_settings::AgentProfileId("orchestrator".into()), cx);
+        });
+
+        SubdirectoryProfileSpawnFixture {
+            fake,
+            agent,
+            project,
+            parent_thread,
+            acp_thread,
+            worktree_abs,
+            model,
+        }
+    }
+
+    fn spawn_agent_tool_run(
+        fixture: &SubdirectoryProfileSpawnFixture,
+        input: crate::tools::SpawnAgentToolInput,
+        cx: &mut TestAppContext,
+    ) -> Task<Result<SpawnAgentToolOutput, SpawnAgentToolOutput>> {
+        let environment = NativeThreadEnvironment {
+            agent: fixture.agent.downgrade(),
+            thread: fixture.parent_thread.downgrade(),
+            acp_thread: fixture.acp_thread.downgrade(),
+        };
+        #[allow(clippy::arc_with_non_send_sync)]
+        let tool = Arc::new(crate::tools::SpawnAgentTool::new(Rc::new(environment)));
+        let (event_stream, _rx) = ToolCallEventStream::test_with_thread(&fixture.parent_thread);
+        let event_stream = event_stream.with_project(fixture.project.clone());
+        cx.update(|cx| tool.run(crate::ToolInput::resolved(input), event_stream, cx))
+    }
+
+    #[gpui::test]
+    async fn test_spawn_agent_subdirectory_profile_end_to_end(cx: &mut TestAppContext) {
+        let fixture = setup_subdirectory_profile_spawn_fixture(cx, true, &["backend"]).await;
+        let task = spawn_agent_tool_run(
+            &fixture,
+            crate::tools::SpawnAgentToolInput {
+                label: "backend work".to_string(),
+                message: "do backend work".to_string(),
+                profile: Some(agent_settings::AgentProfileId("backend".into())),
+                ..Default::default()
+            },
+            cx,
+        );
+
+        cx.run_until_parked();
+        let request = fixture
+            .fake
+            .pending_completions_for(&fixture.model)
+            .pop()
+            .expect("subagent model request");
+        fixture
+            .fake
+            .send_text(&fixture.model, &request, "backend done");
+        fixture.fake.end_stream(&fixture.model, &request);
+        cx.run_until_parked();
+
+        let result = task.await;
+        let SpawnAgentToolOutput::Success { session_id, .. } =
+            result.expect("spawn_agent with subdirectory profile should succeed")
+        else {
+            panic!("expected spawn_agent success, got an error output");
+        };
+
+        let spawned_thread = fixture.agent.read_with(cx, |agent, _| {
+            agent
+                .sessions
+                .get(&session_id)
+                .expect("spawned session is registered")
+                .thread
+                .clone()
+        });
+        spawned_thread.read_with(cx, |thread, cx| {
+            assert_eq!(
+                thread.working_dir(),
+                Some(fixture.worktree_abs.join("backend").as_path()),
+                "working_dir '.' must resolve to the subdirectory origin"
+            );
+            let enabled_tools = thread
+                .enabled_tool_names(cx)
+                .into_iter()
+                .map(|name| name.to_string())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                enabled_tools,
+                vec!["edit_file".to_string(), "read_file".to_string()],
+                "enabled tools must reflect the subdirectory profile"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_spawn_agent_subdirectory_profile_rejected_when_flag_off(cx: &mut TestAppContext) {
+        let fixture = setup_subdirectory_profile_spawn_fixture(cx, false, &["backend"]).await;
+        let result = spawn_agent_tool_run(
+            &fixture,
+            crate::tools::SpawnAgentToolInput {
+                label: "backend work".to_string(),
+                message: "do backend work".to_string(),
+                profile: Some(agent_settings::AgentProfileId("backend".into())),
+                ..Default::default()
+            },
+            cx,
+        )
+        .await;
+
+        let Err(SpawnAgentToolOutput::Error { error, .. }) = result else {
+            panic!("expected Unknown profile error, got {result:?}");
+        };
+        assert!(
+            error.contains("Unknown profile 'backend'"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_spawn_agent_subdirectory_profile_delegation_gating(cx: &mut TestAppContext) {
+        let fixture = setup_subdirectory_profile_spawn_fixture(cx, true, &["write"]).await;
+        let result = spawn_agent_tool_run(
+            &fixture,
+            crate::tools::SpawnAgentToolInput {
+                label: "backend work".to_string(),
+                message: "do backend work".to_string(),
+                profile: Some(agent_settings::AgentProfileId("backend".into())),
+                ..Default::default()
+            },
+            cx,
+        )
+        .await;
+
+        let Err(SpawnAgentToolOutput::Error { error, .. }) = result else {
+            panic!("expected delegation error, got {result:?}");
+        };
+        assert!(
+            error.contains("is not allowed to spawn profile 'backend'"),
+            "unexpected error: {error}"
+        );
     }
 
     /// Finding 1: a profile-level `task_worktree_repo` must anchor the task

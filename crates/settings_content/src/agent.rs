@@ -486,6 +486,15 @@ pub struct AgentSettingsContent {
     pub default_profile: Option<Arc<str>>,
     /// The available agent profiles.
     pub profiles: Option<IndexMap<Arc<str>, AgentProfileContent>>,
+    /// Whether agent profiles defined in subdirectory settings files are also
+    /// visible at the worktree root.
+    ///
+    /// This is opt-in. When enabled, profiles from subdirectory settings files
+    /// become available at the worktree root as delegation targets. Profiles
+    /// defined at a shallower location win on id conflicts.
+    ///
+    /// Default: false
+    pub include_subdirectory_profiles: Option<bool>,
     /// Controls whether and how deeply sub-agents can nest further
     /// sub-agents via `spawn_agent`.
     pub nested_sub_agents: Option<NestedSubAgentsSettingsContent>,
