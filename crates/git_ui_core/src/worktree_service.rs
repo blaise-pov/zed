@@ -1,6 +1,6 @@
 use std::error::Error;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::anyhow;
@@ -448,6 +448,35 @@ async fn fetch_remote_for_worktree_base(
     Ok(())
 }
 
+/// The path that anchors a repository's linked-worktree location: the main
+/// worktree when one exists, otherwise the common Git directory (bare
+/// repositories). Mirrors `RepositorySnapshot::linked_worktree_anchor_path`,
+/// which is private to `git_store`.
+fn linked_worktree_anchor_path(snapshot: &project::git_store::RepositorySnapshot) -> &Path {
+    snapshot
+        .main_worktree_abs_path()
+        .unwrap_or(snapshot.common_dir_abs_path.as_ref())
+}
+
+/// Resolves the `git.worktree_directory` setting for one repository.
+///
+/// Anchors on the repository's linked-worktree anchor path so linked
+/// worktrees of the same repository share a base. When the owning project is
+/// unavailable, or the anchor is outside every worktree (e.g. a remote SSH
+/// checkout), falls back to the global setting.
+fn resolve_worktree_directory_setting(
+    project: Option<&Entity<Project>>,
+    anchor_path: &Path,
+    cx: &gpui::App,
+) -> String {
+    match project {
+        Some(project) => {
+            ProjectSettings::worktree_directory_for_repo(&project.read(cx), anchor_path, cx)
+        }
+        None => ProjectSettings::get_global(cx).git.worktree_directory.clone(),
+    }
+}
+
 /// Kicks off an async git-worktree creation for each repository. Returns:
 ///
 /// - `creation_infos`: a vec of `(repo, new_path, receiver)` tuples.
@@ -460,13 +489,16 @@ async fn fetch_remote_for_worktree_base(
 /// so we create the new worktree only once and remap every contributing
 /// work directory onto it. Without this dedup, the second `git worktree add`
 /// fails with "already exists".
+///
+/// `git.worktree_directory` is resolved per repository from project-local
+/// settings, falling back to the global value when the project is unavailable.
 fn start_worktree_creations(
     git_repos: &[Entity<Repository>],
+    project: Option<&Entity<Project>>,
     worktree_name: Option<String>,
     existing_worktree_names: &[String],
     existing_worktree_paths: &HashSet<PathBuf>,
     base_ref: Option<String>,
-    worktree_directory_setting: &str,
     rng: &mut impl rand::Rng,
     cx: &mut gpui::App,
 ) -> anyhow::Result<(
@@ -488,9 +520,13 @@ fn start_worktree_creations(
     });
 
     for repo in git_repos {
+        let worktree_directory_setting = {
+            let anchor_path = linked_worktree_anchor_path(&repo.read(cx).snapshot()).to_path_buf();
+            resolve_worktree_directory_setting(project, &anchor_path, cx)
+        };
         let (work_dir, new_path, receiver) = repo.update(cx, |repo, _cx| {
             let new_path =
-                repo.path_for_new_linked_worktree(&worktree_name, worktree_directory_setting)?;
+                repo.path_for_new_linked_worktree(&worktree_name, &worktree_directory_setting)?;
             if existing_worktree_paths.contains(&new_path) {
                 anyhow::bail!("A worktree already exists at {}", new_path.display());
             }
@@ -985,13 +1021,6 @@ async fn do_create_worktree(
             .map(|repo| repo.update(cx, |repo, _cx| repo.worktrees()))
             .collect()
     })?;
-    let worktree_directory_setting = cx.update(|_, cx| {
-        ProjectSettings::get_global(cx)
-            .git
-            .worktree_directory
-            .clone()
-    })?;
-
     let mut existing_worktree_names = Vec::new();
     let mut existing_worktree_paths = HashSet::default();
     for result in futures::future::join_all(worktree_receivers).await {
@@ -1043,13 +1072,16 @@ async fn do_create_worktree(
     let base_ref = resolve_worktree_branch_target(&branch_target);
 
     let (creation_infos, path_remapping) = cx.update(|_, cx| {
+        let project = workspace
+            .upgrade()
+            .map(|workspace| workspace.read(cx).project().clone());
         start_worktree_creations(
             &git_repos,
+            project.as_ref(),
             worktree_name,
             &existing_worktree_names,
             &existing_worktree_paths,
             base_ref,
-            &worktree_directory_setting,
             &mut rng,
             cx,
         )
@@ -1788,5 +1820,93 @@ mod tests {
             WorktreeCreateTarget::CurrentBranch.branch_label(true, Some("feature")),
             "current branches"
         );
+    }
+
+    /// Project-local `git.worktree_directory` is resolved per repository for
+    /// worktree creation; the fallback keeps the global value when no project
+    /// is available.
+    #[gpui::test]
+    async fn test_resolve_worktree_directory_setting_honors_project_local(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+
+        let global_directory = cx.update(|cx| {
+            ProjectSettings::get_global(cx)
+                .git
+                .worktree_directory
+                .clone()
+        });
+        let local_directory = "../local-worktrees";
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/root"),
+            json!({
+                "project": {
+                    ".git": { "HEAD": "ref: refs/heads/main\n" },
+                    ".zed": {
+                        "settings.json": format!(
+                            r#"{{ "git": {{ "worktree_directory": "{local_directory}" }} }}"#
+                        ),
+                    },
+                    "src": { "main.rs": "fn main() {}" },
+                },
+            }),
+        )
+        .await;
+
+        let root = PathBuf::from(path!("/root/project"));
+        let project = Project::test(fs.clone(), [root.as_path()], cx).await;
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            let repo = project
+                .read(cx)
+                .repositories(cx)
+                .values()
+                .next()
+                .expect("project should have a git repository")
+                .clone();
+            let anchor = linked_worktree_anchor_path(&repo.read(cx).snapshot()).to_path_buf();
+            assert_eq!(anchor, root);
+
+            // The repository is inside the project worktree with a local
+            // override, so creation resolves to the local base.
+            assert_eq!(
+                resolve_worktree_directory_setting(Some(&project), &anchor, cx),
+                local_directory
+            );
+
+            // Without an owning project, keep the global value.
+            assert_eq!(
+                resolve_worktree_directory_setting(None, &anchor, cx),
+                global_directory
+            );
+
+            // An anchor outside every worktree falls back to the global value.
+            assert_eq!(
+                resolve_worktree_directory_setting(
+                    Some(&project),
+                    Path::new("/elsewhere"),
+                    cx
+                ),
+                global_directory
+            );
+
+            // The resulting worktree path lives under the project-local base.
+            let new_path = repo
+                .read(cx)
+                .snapshot()
+                .path_for_new_linked_worktree("feature", local_directory)
+                .expect("should resolve new linked worktree path");
+            assert_eq!(
+                new_path,
+                PathBuf::from(path!("/root/local-worktrees/project/feature/project"))
+            );
+        });
     }
 }
