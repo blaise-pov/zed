@@ -58,6 +58,11 @@ pub struct RootPlan {
     /// directory and refuses to delete anything if the time has changed,
     /// which means the worktree was recreated outside Zed.
     pub recorded_created_at: SystemTime,
+    /// The Zed-managed worktrees base directory the worktree was created in,
+    /// resolved from project-local settings (or the global fallback) when the
+    /// plan was built. Used by [`remove_root`] to clean up empty managed
+    /// ancestor directories.
+    pub worktrees_base: PathBuf,
 }
 
 /// A `Project` that references a worktree being archived, paired with the
@@ -155,53 +160,40 @@ pub fn build_root_plan(
         return None;
     }
 
+    // Only linked worktrees can be archived to disk via `git worktree remove`.
+    // Main worktrees must be left alone — git refuses to remove them.
+    // One pass locates the owning project, its snapshot, and the repository.
     let linked_repo = workspaces
         .iter()
-        .filter(|workspace| matches_target_connection(workspace.read(cx).project(), cx))
-        .flat_map(|workspace| {
-            workspace
-                .read(cx)
-                .project()
+        .filter_map(|workspace| {
+            let project = workspace.read(cx).project().clone();
+            if !matches_target_connection(&project, cx) {
+                return None;
+            }
+            let repo = project
                 .read(cx)
                 .repositories(cx)
                 .values()
-                .cloned()
-                .collect::<Vec<_>>()
-        })
-        .find_map(|repo| {
+                .find(|repo| {
+                    let snapshot = repo.read(cx).snapshot();
+                    snapshot.is_linked_worktree()
+                        && snapshot.work_directory_abs_path.as_ref() == path.as_path()
+                })
+                .cloned()?;
             let snapshot = repo.read(cx).snapshot();
-            (snapshot.is_linked_worktree()
-                && snapshot.work_directory_abs_path.as_ref() == path.as_path())
-            .then_some((snapshot, repo))
-        });
-
-    // Only linked worktrees can be archived to disk via `git worktree remove`.
-    // Main worktrees must be left alone — git refuses to remove them.
-    let (linked_snapshot, repo) = linked_repo?;
+            Some((project, snapshot, repo))
+        })
+        .next();
+    let (owning_project, linked_snapshot, repo) = linked_repo?;
     let main_repo_path = linked_snapshot.main_worktree_abs_path()?.to_path_buf();
 
     // Only archive worktrees that live inside the Zed-managed worktrees
     // directory (configured via `git.worktree_directory`). Worktrees the
     // user created outside that directory should be left untouched.
-    let owning_project = workspaces
-        .iter()
-        .map(|workspace| workspace.read(cx).project().clone())
-        .find(|project| {
-            matches_target_connection(project, cx)
-                && project
-                    .read(cx)
-                    .repositories(cx)
-                    .values()
-                    .any(|repo| {
-                        let snapshot = repo.read(cx).snapshot();
-                        snapshot.is_linked_worktree()
-                            && snapshot.work_directory_abs_path.as_ref() == path.as_path()
-                    })
-        });
     let worktrees_base = worktrees_base_for_repo(
         &main_repo_path,
         linked_snapshot.path_style,
-        owning_project.as_ref(),
+        Some(&owning_project),
         cx,
     )?;
     if !path.starts_with(&worktrees_base) {
@@ -230,6 +222,7 @@ pub fn build_root_plan(
         branch_name,
         remote_connection: remote_connection.cloned(),
         recorded_created_at,
+        worktrees_base,
     })
 }
 
@@ -351,7 +344,11 @@ async fn remove_root_after_worktree_removal(
     // runs on the headless server via the `GitRemoveWorktree` RPC, which is
     // the only code path with access to the remote machine's filesystem.
     let receiver = repo.update(cx, |repo: &mut Repository, _cx| {
-        repo.remove_worktree(root.root_path.clone(), true)
+        repo.remove_worktree_with_managed_base(
+            root.root_path.clone(),
+            true,
+            Some(root.worktrees_base.clone()),
+        )
     });
     let result = receiver
         .await
