@@ -1704,26 +1704,7 @@ mod tests {
         AgentSettings::register(cx);
     }
 
-    fn set_root_local_settings(cx: &mut gpui::App, json: &str) {
-        use gpui::UpdateGlobal as _;
-        use settings::{LocalSettingsKind, LocalSettingsPath, WorktreeId};
-
-        SettingsStore::update_global(cx, |store, cx| {
-            store
-                .set_local_settings(
-                    WorktreeId::from_usize(1),
-                    LocalSettingsPath::InWorktree(Arc::from(
-                        util::rel_path::RelPath::from_unix_str("").unwrap(),
-                    )),
-                    LocalSettingsKind::Settings,
-                    Some(json),
-                    cx,
-                )
-                .unwrap();
-        });
-    }
-
-    fn set_subdirectory_local_settings(cx: &mut gpui::App, path: &str, json: &str) {
+    fn set_local_settings_at(cx: &mut gpui::App, path: &str, json: &str) {
         use gpui::UpdateGlobal as _;
         use settings::{LocalSettingsKind, LocalSettingsPath, WorktreeId};
 
@@ -1758,8 +1739,9 @@ mod tests {
         // Case A: flag on, both profiles visible, graph valid.
         {
             register_agent_settings(cx);
-            set_root_local_settings(
+            set_local_settings_at(
                 cx,
+                "",
                 r#"{
                     "agent": {
                         "include_subdirectory_profiles": true,
@@ -1772,7 +1754,7 @@ mod tests {
                     }
                 }"#,
             );
-            set_subdirectory_local_settings(
+            set_local_settings_at(
                 cx,
                 "backend",
                 r#"{ "agent": { "profiles": { "backend": { "name": "Backend" } } } }"#,
@@ -1803,8 +1785,9 @@ mod tests {
         // Case B: flag absent everywhere -> only root profiles visible.
         {
             register_agent_settings(cx);
-            set_root_local_settings(
+            set_local_settings_at(
                 cx,
+                "",
                 r#"{
                     "agent": {
                         "profiles": {
@@ -1816,7 +1799,7 @@ mod tests {
                     }
                 }"#,
             );
-            set_subdirectory_local_settings(
+            set_local_settings_at(
                 cx,
                 "backend",
                 r#"{ "agent": { "profiles": { "backend": { "name": "Backend" } } } }"#,
@@ -1839,8 +1822,9 @@ mod tests {
         // Case C: flag on, id conflict -> root name wins.
         {
             register_agent_settings(cx);
-            set_root_local_settings(
+            set_local_settings_at(
                 cx,
+                "",
                 r#"{
                     "agent": {
                         "include_subdirectory_profiles": true,
@@ -1848,7 +1832,7 @@ mod tests {
                     }
                 }"#,
             );
-            set_subdirectory_local_settings(
+            set_local_settings_at(
                 cx,
                 "backend",
                 r#"{ "agent": { "profiles": { "backend": { "name": "Sub Backend" } } } }"#,
@@ -1867,5 +1851,59 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[gpui::test]
+    fn nested_subdirectory_profile_conflict_prefers_shallower_origin(cx: &mut gpui::App) {
+        register_agent_settings(cx);
+        set_local_settings_at(
+            cx,
+            "",
+            r#"{ "agent": { "include_subdirectory_profiles": true } }"#,
+        );
+        set_local_settings_at(
+            cx,
+            "backend",
+            r#"{ "agent": { "profiles": { "backend": { "name": "Shallow Backend" } } } }"#,
+        );
+        set_local_settings_at(
+            cx,
+            "backend/nested",
+            r#"{ "agent": { "profiles": { "backend": { "name": "Nested Backend" } } } }"#,
+        );
+
+        let settings = root_location(cx);
+        let backend = AgentProfileId("backend".into());
+        assert_eq!(settings.profiles[&backend].name, "Shallow Backend");
+        assert_eq!(
+            settings.profiles[&backend].origin,
+            ProfileOrigin::Project {
+                worktree_id: settings::WorktreeId::from_usize(1),
+                path: Arc::from(
+                    util::rel_path::RelPath::from_unix_str("backend/.zed/settings.json")
+                        .unwrap()
+                ),
+            }
+        );
+    }
+
+    #[gpui::test]
+    fn subdirectory_cannot_enable_include_subdirectory_profiles_for_root(cx: &mut gpui::App) {
+        register_agent_settings(cx);
+        set_local_settings_at(cx, "", r#"{ "agent": {} }"#);
+        set_local_settings_at(
+            cx,
+            "backend",
+            r#"{
+                "agent": {
+                    "include_subdirectory_profiles": true,
+                    "profiles": { "backend": { "name": "Backend" } }
+                }
+            }"#,
+        );
+
+        let settings = root_location(cx);
+        assert!(!settings.include_subdirectory_profiles);
+        assert!(!settings.profiles.contains_key(&AgentProfileId("backend".into())));
     }
 }

@@ -3787,6 +3787,17 @@ pub struct NativeThreadEnvironment {
     acp_thread: WeakEntity<AcpThread>,
 }
 
+/// How a `.` value in a profile path setting resolves against the profile
+/// origin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OriginDotMeaning {
+    /// `.` means the origin directory for a subdirectory origin, and escapes
+    /// otherwise.
+    WorkingDir,
+    /// `.` always escapes, even for a subdirectory origin.
+    Escape,
+}
+
 /// A path value in the resolve-once chain for subagent working directories and
 /// repositories. Mirrors the tri-state of the profile settings: unset inherits,
 /// `.` escapes inheritance, and a value is used as a resolved absolute path.
@@ -3816,20 +3827,20 @@ impl PathChoice {
     /// the profile origin directory when the origin is in a subdirectory of a
     /// worktree, and otherwise against the first visible worktree.
     ///
-    /// `working_dir` `.` means the origin directory for a subdirectory origin
-    /// and escapes otherwise. `task_worktree_repo` `.` always escapes.
+    /// `dot_meaning` selects what `.` resolves to: the origin directory for
+    /// `working_dir`, or an escape for `task_worktree_repo`.
     pub(crate) fn from_configured_with_origin(
         value: Option<&str>,
         project: Option<&Entity<Project>>,
         origin: Option<&agent_settings::ProfileOrigin>,
-        is_working_dir: bool,
+        dot_meaning: OriginDotMeaning,
         cx: &App,
     ) -> Self {
         let origin_base = origin.and_then(|origin| profile_origin_dir(origin, project, cx));
         match value {
             None => Self::Unset,
-            Some(".") => match (&origin_base, is_working_dir) {
-                (Some(origin_dir), true) => Self::Value(origin_dir.clone()),
+            Some(".") => match (&origin_base, dot_meaning) {
+                (Some(origin_dir), OriginDotMeaning::WorkingDir) => Self::Value(origin_dir.clone()),
                 _ => Self::Escape,
             },
             Some(value) => {
@@ -3976,7 +3987,7 @@ pub(crate) fn resolve_subagent_paths(
             profile_settings.and_then(|profile| profile.working_dir.as_deref()),
             project,
             profile_settings.map(|profile| &profile.origin),
-            true,
+            OriginDotMeaning::WorkingDir,
             cx,
         )
     } else {
@@ -3986,7 +3997,7 @@ pub(crate) fn resolve_subagent_paths(
         profile_settings.and_then(|profile| profile.task_worktree_repo.as_deref()),
         project,
         profile_settings.map(|profile| &profile.origin),
-        false,
+        OriginDotMeaning::Escape,
         cx,
     );
 
@@ -14042,11 +14053,7 @@ mod internal_tests {
         use gpui::UpdateGlobal as _;
         use settings::{LocalSettingsKind, LocalSettingsPath};
 
-        let path: Arc<RelPath> = if path.is_empty() {
-            RelPath::empty_arc()
-        } else {
-            Arc::from(RelPath::from_unix_str(path).unwrap())
-        };
+        let path: Arc<RelPath> = Arc::from(RelPath::from_unix_str(path).unwrap());
         cx.update(|cx| {
             SettingsStore::update_global(cx, |store, cx| {
                 store

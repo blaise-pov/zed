@@ -91,9 +91,8 @@ pub trait Settings: 'static + Send + Sync + Sized {
     /// [`BTreeMap`] path order, so ancestors before descendants.
     fn from_settings_with_subtree_locals(
         content: &SettingsContent,
-        subtree_locals: &[&SettingsContent],
+        _subtree_locals: &[&SettingsContent],
     ) -> Self {
-        let _ = subtree_locals;
         Self::from_settings(content)
     }
 
