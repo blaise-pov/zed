@@ -6177,6 +6177,8 @@ See the [debugger page](../debugger.md) for more information about debugging sup
 - Setting: `git.worktree_directory`
 - Default: `"../worktrees"`
 
+You can set this key in user settings or in a project's `.zed/settings.json` file. The value must be a relative path; absolute paths are rejected.
+
 When the resolved directory falls outside the project root, the project's directory name is automatically appended so that sibling repos don't collide. For example, with the default `"../worktrees"` and a project at `~/code/zed`, worktrees are created under `~/code/worktrees/zed/`.
 
 When the resolved directory is inside the project root, no extra component is added (it's already project-scoped).
