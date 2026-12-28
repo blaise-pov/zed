@@ -4223,9 +4223,9 @@ async fn is_ancestor(
     traverse_commit_parents(reader, ancestor, descendant).await
 }
 
-/// Returns `Some(true)` when `merge_sha` is a commit that contains `goal_sha`
-/// among its first-parent/merge ancestry, `Some(false)` when it provably does
-/// not, and `None` when the commit graph is unavailable.
+/// Returns `Some(true)` when `merge_sha` is a merge commit whose ancestry
+/// contains `goal_sha` (over all parents, not just the first), `Some(false)`
+/// when it provably does not, and `None` when the commit graph is unavailable.
 async fn is_merge_commit_containing(
     git_repo: &Arc<dyn git::repository::GitRepository>,
     merge_sha: &str,
@@ -4260,7 +4260,13 @@ async fn traverse_commit_parents(
         }
         match reader.read(oid).await {
             Ok(commit) => {
-                for parent in commit.parents {
+                // Push parents in reverse so the LIFO stack visits the first
+                // parent first. For a merge commit `[goal, task]` the goal
+                // side is therefore explored first, which keeps the guard's
+                // walk O(1) in the normal serialized case. The fast-forward
+                // check still walks the full task ancestry when the branches
+                // diverged; that is an accepted tradeoff.
+                for parent in commit.parents.into_iter().rev() {
                     stack.push(parent);
                 }
             }
@@ -4272,11 +4278,7 @@ async fn traverse_commit_parents(
             }
         }
     }
-    if provable {
-        Ok(Some(false))
-    } else {
-        Ok(None)
-    }
+    if provable { Ok(Some(false)) } else { Ok(None) }
 }
 
 pub fn merge_task_branch_into_goal(
@@ -6597,11 +6599,14 @@ mod tests {
         .await;
 
         let dot_git = std::path::Path::new(path!("/root/.git"));
+        // Seed valid OID shas so `is_ancestor` can walk the commit graph.
+        let goal_sha_oid = fs::string_to_oid("goal-sha-100");
+        let goal_sha = goal_sha_oid.to_string();
         fs.with_git_state(dot_git, true, |state| {
             state
                 .refs
-                .insert("refs/heads/main".into(), "main-sha-100".into());
-            state.refs.insert("HEAD".into(), "main-sha-100".into());
+                .insert("refs/heads/main".into(), goal_sha.clone());
+            state.refs.insert("HEAD".into(), goal_sha.clone());
             state.branches.insert("main".into());
         })
         .unwrap();
@@ -6646,32 +6651,72 @@ mod tests {
         .await
         .unwrap();
 
-        let details = cx
-            .update(|cx| commit_and_merge_task_worktree(project.clone(), &task.id, false, cx))
+        // Commit the task worktree, then record a valid-OID task tip whose
+        // single parent is the goal tip, proving the fast-forward ancestry.
+        cx.spawn({
+            let fs = fs.clone();
+            let worktree_path = worktree_path.clone();
+            let task_id = task.id.to_string();
+            move |mut cx| async move {
+                commit_task_worktree(fs, worktree_path, task_id, false, &mut cx).await
+            }
+        })
+        .await
+        .unwrap();
+
+        let task_sha_oid = fs::string_to_oid("task-ff-sha-200");
+        let task_sha = task_sha_oid.to_string();
+        fs.set_commit_data(
+            dot_git,
+            [(
+                git::repository::CommitData {
+                    sha: task_sha_oid,
+                    parents: smallvec::smallvec![goal_sha_oid],
+                    author_name: "Test User".into(),
+                    author_email: "test@example.com".into(),
+                    commit_timestamp: 0,
+                    subject: "FF task".into(),
+                    message: "FF task".into(),
+                },
+                false,
+            )],
+        );
+        fs.with_git_state(dot_git, true, |state| {
+            state
+                .refs
+                .insert("refs/heads/agent-task/TASK-FF-1".into(), task_sha.clone());
+            state
+                .refs
+                .insert("agent-task/TASK-FF-1".into(), task_sha.clone());
+        })
+        .unwrap();
+
+        let outcome = cx
+            .update(|cx| merge_task_branch_into_goal(project.clone(), &task.id, cx))
             .await
             .unwrap();
-
-        assert_eq!(details.commit_error, None);
-        assert_eq!(details.merge_conflict, None);
-        let merged_into = details
-            .merged_into
-            .expect("must be merged into goal branch");
-        assert_eq!(merged_into.target_ref, "refs/heads/agent-goal/GOAL-FF");
-        assert_ne!(merged_into.sha, "main-sha-100");
+        assert_eq!(
+            outcome,
+            MergeOutcome::FastForward {
+                target_ref: "refs/heads/agent-goal/GOAL-FF".to_string(),
+                sha: task_sha.clone(),
+            },
+            "goal tip is an ancestor of the task tip, so the merge must fast-forward"
+        );
 
         let goal_sha = fs
             .with_git_state(dot_git, false, |state| {
                 state.refs.get("refs/heads/agent-goal/GOAL-FF").cloned()
             })
             .unwrap();
-        assert_eq!(goal_sha, Some(merged_into.sha));
+        assert_eq!(goal_sha, Some(task_sha));
 
         let main_sha = fs
             .with_git_state(dot_git, false, |state| {
                 state.refs.get("refs/heads/main").cloned()
             })
             .unwrap();
-        assert_eq!(main_sha, Some("main-sha-100".to_string()));
+        assert_eq!(main_sha, Some(goal_sha_oid.to_string()));
     }
 
     #[gpui::test]
@@ -6811,25 +6856,90 @@ mod tests {
         assert_eq!(current_goal_sha, Some(merge_sha));
     }
 
-    /// Mirrors `fs::fake_git_repo::string_to_oid`: fake commit parents are
-    /// recorded as the hashed OID of each parent string when the string is
-    /// not itself a valid OID.
-    fn fake_string_to_oid(s: &str) -> git::Oid {
-        if let Ok(oid) = s.parse::<git::Oid>() {
-            oid
-        } else {
-            use std::hash::{Hash as _, Hasher as _};
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            s.hash(&mut hasher);
-            let h1 = hasher.finish();
-            "oid".hash(&mut hasher);
-            let h2 = hasher.finish();
-            let mut bytes = [0u8; 20];
-            bytes[0..8].copy_from_slice(&h1.to_be_bytes());
-            bytes[8..16].copy_from_slice(&h2.to_be_bytes());
-            bytes[16..20].copy_from_slice(&(h1 ^ h2).to_be_bytes()[0..4]);
-            git::Oid::from_bytes(&bytes).expect("20 bytes is valid Oid")
-        }
+    #[gpui::test]
+    async fn test_is_ancestor_walks_commit_parents(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/root"),
+            json!({
+                ".git": { "HEAD": "ref: refs/heads/main\n" }
+            }),
+        )
+        .await;
+
+        let dot_git = std::path::Path::new(path!("/root/.git"));
+        let git_repo = fs.open_repo(dot_git, None).unwrap();
+
+        // Build a small DAG via `commit_tree`, which populates the fake
+        // repo's `commit_data` so the reader can walk commit parents:
+        //
+        //   root -> a -> b
+        //               \-> merge (parents: a, c)
+        //         a -> c (diverged from b)
+        let root = git_repo
+            .commit_tree("tree-root".into(), vec![], "root".into(), None)
+            .await
+            .unwrap();
+        let a = git_repo
+            .commit_tree("tree-a".into(), vec![root.clone()], "a".into(), None)
+            .await
+            .unwrap();
+        let b = git_repo
+            .commit_tree("tree-b".into(), vec![a.clone()], "b".into(), None)
+            .await
+            .unwrap();
+        let c = git_repo
+            .commit_tree("tree-c".into(), vec![a.clone()], "c".into(), None)
+            .await
+            .unwrap();
+        let merge = git_repo
+            .commit_tree(
+                "tree-merge".into(),
+                vec![a.clone(), c.clone()],
+                "merge".into(),
+                None,
+            )
+            .await
+            .unwrap();
+
+        // Ancestors on the first-parent chain are found.
+        assert_eq!(
+            is_ancestor(&git_repo, &root, &b).await.unwrap(),
+            Some(true),
+            "root is an ancestor of b"
+        );
+        assert_eq!(
+            is_ancestor(&git_repo, &a, &b).await.unwrap(),
+            Some(true),
+            "a is an ancestor of b"
+        );
+        assert_eq!(
+            is_ancestor(&git_repo, &b, &a).await.unwrap(),
+            Some(false),
+            "b is not an ancestor of a"
+        );
+        // Diverged tips are not ancestors of each other.
+        assert_eq!(
+            is_ancestor(&git_repo, &b, &c).await.unwrap(),
+            Some(false),
+            "b and c diverge"
+        );
+        // A merge commit contains both of its parent histories.
+        assert_eq!(
+            is_ancestor(&git_repo, &c, &merge).await.unwrap(),
+            Some(true),
+            "c is an ancestor of the merge commit"
+        );
+        // Identical tips are trivially ancestors.
+        assert_eq!(is_ancestor(&git_repo, &a, &a).await.unwrap(), Some(true));
+        // A missing object yields None (unprovable), not false.
+        let missing = fs::string_to_oid("missing-commit-sha").to_string();
+        assert_eq!(
+            is_ancestor(&git_repo, &a, &missing).await.unwrap(),
+            None,
+            "a missing object cannot be proven either way"
+        );
     }
 
     /// Walks the fake repository's recorded commit graph (merge commits from
@@ -6848,7 +6958,7 @@ mod tests {
             // Build a lookup from hashed-parent OID string -> raw sha string.
             let mut oid_to_raw: HashMap<String, String> = HashMap::new();
             for raw in tip_parents.keys() {
-                oid_to_raw.insert(fake_string_to_oid(raw).to_string(), raw.clone());
+                oid_to_raw.insert(fs::string_to_oid(raw).to_string(), raw.clone());
             }
             let graph: HashMap<String, Vec<String>> = state
                 .graph_commits
@@ -6902,7 +7012,7 @@ mod tests {
     ) -> Option<Vec<String>> {
         let mut oid_to_raw: HashMap<String, String> = HashMap::new();
         for raw in tip_parents.keys() {
-            oid_to_raw.insert(fake_string_to_oid(raw).to_string(), raw.clone());
+            oid_to_raw.insert(fs::string_to_oid(raw).to_string(), raw.clone());
         }
         fs.with_git_state(dot_git, false, |state| {
             state
@@ -7102,10 +7212,10 @@ mod tests {
         .await
         .unwrap();
 
-        let details_resumed =
-            cx.update(|cx| commit_and_merge_task_worktree(project.clone(), &task_a.id, false, cx))
-                .await
-                .unwrap();
+        let details_resumed = cx
+            .update(|cx| commit_and_merge_task_worktree(project.clone(), &task_a.id, false, cx))
+            .await
+            .unwrap();
         assert_eq!(details_resumed.commit_error, None);
         assert_eq!(details_resumed.merge_conflict, None);
         let resumed_task_tip = details_resumed.head_sha.clone();
@@ -7133,8 +7243,14 @@ mod tests {
         // the previous goal tip (with both sibling integration merges), the
         // sibling task tip, and the resumed task's new commit.
         assert!(
-            fake_commit_is_ancestor(&fs, dot_git, &tip_parents, &goal_before_resume, &goal_after_resume),
-            "previous goal tip ({goal_before_resume}) must remain reachable from the new goal tip ({goal_after_resume}); merge-back must not fast-forward to the bare task tip"
+            fake_commit_is_ancestor(
+                &fs,
+                dot_git,
+                &tip_parents,
+                &goal_before_resume,
+                &goal_after_resume
+            ),
+            "previous goal tip ({goal_before_resume}) must stay reachable from {goal_after_resume}"
         );
         assert!(
             fake_commit_is_ancestor(&fs, dot_git, &tip_parents, &task_b_tip, &goal_after_resume),
