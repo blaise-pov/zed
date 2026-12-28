@@ -122,7 +122,7 @@ impl FakeGitRepositoryState {
     }
 }
 
-fn string_to_oid(s: &str) -> git::Oid {
+pub fn string_to_oid(s: &str) -> git::Oid {
     if let Ok(oid) = <git::Oid as std::str::FromStr>::from_str(s) {
         oid
     } else {

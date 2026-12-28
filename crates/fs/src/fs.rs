@@ -57,6 +57,8 @@ use collections::{BTreeMap, btree_map};
 #[cfg(feature = "test-support")]
 pub use fake_git_repo::FakeBlobReadGate;
 #[cfg(feature = "test-support")]
+pub use fake_git_repo::string_to_oid;
+#[cfg(feature = "test-support")]
 use fake_git_repo::{FakeCommitDataEntry, FakeGitRepositoryState};
 #[cfg(feature = "test-support")]
 use git::{
