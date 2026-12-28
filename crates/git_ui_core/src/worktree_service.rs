@@ -15,6 +15,7 @@ use project::Project;
 use project::git_store::Repository;
 use project::project_settings::ProjectSettings;
 use project::trusted_worktrees::{PathTrust, TrustedWorktrees};
+use project::worktrees_directory_for_repo;
 use remote::RemoteConnectionOptions;
 use settings::Settings;
 use ui::prelude::*;
@@ -26,6 +27,7 @@ use zed_actions::NewWorktreeBranchTarget;
 use git::repository::{FetchOptions, Remote};
 
 use util::ResultExt as _;
+use util::paths::PathStyle;
 
 use crate::askpass_modal::AskPassModal;
 use crate::notifications::{open_output, show_error_toast};
@@ -448,23 +450,13 @@ async fn fetch_remote_for_worktree_base(
     Ok(())
 }
 
-/// The path that anchors a repository's linked-worktree location: the main
-/// worktree when one exists, otherwise the common Git directory (bare
-/// repositories). Mirrors `RepositorySnapshot::linked_worktree_anchor_path`,
-/// which is private to `git_store`.
-fn linked_worktree_anchor_path(snapshot: &project::git_store::RepositorySnapshot) -> &Path {
-    snapshot
-        .main_worktree_abs_path()
-        .unwrap_or(snapshot.common_dir_abs_path.as_ref())
-}
-
 /// Resolves the `git.worktree_directory` setting for one repository.
 ///
-/// Anchors on the repository's linked-worktree anchor path so linked
-/// worktrees of the same repository share a base. When the owning project is
-/// unavailable, or the anchor is outside every worktree (e.g. a remote SSH
-/// checkout), falls back to the global setting.
-fn resolve_worktree_directory_setting(
+/// Anchors on the repository's [`project::git_store::RepositorySnapshot::linked_worktree_anchor_path`]
+/// so linked worktrees of the same repository share a base. When the owning
+/// project is unavailable, or the anchor is outside every worktree (e.g. a
+/// remote SSH checkout), falls back to the global setting.
+pub(crate) fn resolve_worktree_directory_setting(
     project: Option<&Entity<Project>>,
     anchor_path: &Path,
     cx: &gpui::App,
@@ -475,6 +467,20 @@ fn resolve_worktree_directory_setting(
         }
         None => ProjectSettings::get_global(cx).git.worktree_directory.clone(),
     }
+}
+
+/// Derives the managed worktree base directory for a repository from the
+/// project-local (or global) `git.worktree_directory` setting. Returns `None`
+/// when the setting cannot be derived, so callers fall back to the default
+/// removal behavior.
+fn managed_worktree_base_for_repo(
+    project: Option<&Entity<Project>>,
+    anchor_path: &Path,
+    path_style: PathStyle,
+    cx: &gpui::App,
+) -> Option<PathBuf> {
+    let setting = resolve_worktree_directory_setting(project, anchor_path, cx);
+    worktrees_directory_for_repo(anchor_path, &setting, path_style).ok()
 }
 
 /// Kicks off an async git-worktree creation for each repository. Returns:
@@ -521,7 +527,11 @@ fn start_worktree_creations(
 
     for repo in git_repos {
         let worktree_directory_setting = {
-            let anchor_path = linked_worktree_anchor_path(&repo.read(cx).snapshot()).to_path_buf();
+            let anchor_path = repo
+                .read(cx)
+                .snapshot()
+                .linked_worktree_anchor_path()
+                .to_path_buf();
             resolve_worktree_directory_setting(project, &anchor_path, cx)
         };
         let (work_dir, new_path, receiver) = repo.update(cx, |repo, _cx| {
@@ -557,6 +567,10 @@ fn start_worktree_creations(
 /// Waits for every in-flight worktree creation to complete. If any
 /// creation fails, all successfully-created worktrees are rolled back
 /// (removed) so the project isn't left in a half-migrated state.
+///
+/// Rollback derives each repository's managed worktree base from the
+/// project-local `git.worktree_directory` setting, so empty managed ancestor
+/// directories are pruned correctly after the removal.
 pub async fn await_and_rollback_on_failure(
     creation_infos: Vec<(
         Entity<Repository>,
@@ -598,8 +612,29 @@ pub async fn await_and_rollback_on_failure(
     for (rollback_repo, rollback_path) in &repos_and_paths {
         let receiver = cx
             .update(|_, cx| {
+                let (anchor_path, path_style) = {
+                    let snapshot = rollback_repo.read(cx).snapshot();
+                    (
+                        snapshot.linked_worktree_anchor_path().to_path_buf(),
+                        snapshot.path_style,
+                    )
+                };
+                let project = rollback_repo
+                    .read(cx)
+                    .git_store()
+                    .and_then(|git_store| git_store.read(cx).project().and_then(|p| p.upgrade()));
+                let managed_base = managed_worktree_base_for_repo(
+                    project.as_ref(),
+                    &anchor_path,
+                    path_style,
+                    cx,
+                );
                 rollback_repo.update(cx, |repo, _cx| {
-                    repo.remove_worktree(rollback_path.clone(), true)
+                    repo.remove_worktree_with_managed_base(
+                        rollback_path.clone(),
+                        true,
+                        managed_base,
+                    )
                 })
             })
             .ok();
@@ -1871,7 +1906,11 @@ mod tests {
                 .next()
                 .expect("project should have a git repository")
                 .clone();
-            let anchor = linked_worktree_anchor_path(&repo.read(cx).snapshot()).to_path_buf();
+            let anchor = repo
+                .read(cx)
+                .snapshot()
+                .linked_worktree_anchor_path()
+                .to_path_buf();
             assert_eq!(anchor, root);
 
             // The repository is inside the project worktree with a local
