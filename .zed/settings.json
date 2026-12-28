@@ -715,7 +715,8 @@
                 ".zed/settings.json",
                 ".zed/prompts/**",
                 ".zed/mcp/**",
-                ".agents/skills/**"
+                ".agents/skills/**",
+                ".rules"
               ]
             },
             "write_file": {
@@ -724,7 +725,8 @@
                 ".zed/settings.json",
                 ".zed/prompts/**",
                 ".zed/mcp/**",
-                ".agents/skills/**"
+                ".agents/skills/**",
+                ".rules"
               ]
             },
             "create_directory": {
@@ -1109,6 +1111,7 @@
               "write_scopes": [
                 "crates/agent/**",
                 "crates/agent_ui/**",
+                "crates/git_ui_core/**",
                 "crates/agent_settings/**",
                 "crates/agent_servers/**",
                 "crates/agent_skills/**",
@@ -1135,6 +1138,7 @@
               "write_scopes": [
                 "crates/agent/**",
                 "crates/agent_ui/**",
+                "crates/git_ui_core/**",
                 "crates/agent_settings/**",
                 "crates/agent_servers/**",
                 "crates/agent_skills/**",
@@ -1228,6 +1232,7 @@
               "write_scopes": [
                 "crates/editor/**",
                 "crates/project/**",
+                "crates/git_ui_core/**",
                 "crates/workspace/**",
                 "crates/language/**",
                 "crates/language_core/**",
@@ -1245,6 +1250,7 @@
               "write_scopes": [
                 "crates/editor/**",
                 "crates/project/**",
+                "crates/git_ui_core/**",
                 "crates/workspace/**",
                 "crates/language/**",
                 "crates/language_core/**",
@@ -1331,6 +1337,7 @@
                 "crates/gpui/**",
                 "crates/gpui_*/**",
                 "crates/ui/**",
+                "crates/git_ui_core/**",
                 "crates/theme/**",
                 "crates/icons/**",
                 "tooling/lints/**",
@@ -1347,6 +1354,7 @@
                 "crates/gpui/**",
                 "crates/gpui_*/**",
                 "crates/ui/**",
+                "crates/git_ui_core/**",
                 "crates/theme/**",
                 "crates/icons/**",
                 "tooling/lints/**",
