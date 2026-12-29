@@ -5379,12 +5379,16 @@ pub fn goal_branch_summary_for_task(task_id: &AgentTaskId) -> Option<GoalBranchS
 mod tests {
     use super::*;
     use crate::AgentTaskStatus;
+    use crate::{
+        AgentTool as _, ReadFileTool, ReadFileToolInput, ToolCallEventStream, ToolInput,
+    };
     use acp_thread::ClientUserMessageId;
+    use action_log::ActionLog;
     use context_server::{ContextServer, ContextServerCommand, ContextServerId};
     use fs::FakeFs;
     use futures::{StreamExt as _, channel::mpsc};
     use gpui::{AppContext as _, BorrowAppContext, TestAppContext};
-    use language_model::LanguageModelRegistry;
+    use language_model::{LanguageModelRegistry, LanguageModelToolResultContent};
     use project::project_settings::ProjectSettings;
     use serde_json::json;
     use settings::{Settings as _, SettingsStore};
@@ -5398,6 +5402,13 @@ mod tests {
             ProjectSettings::register(cx);
             agent_settings::AgentSettings::register(cx);
         });
+    }
+
+    fn tool_error_text(content: LanguageModelToolResultContent) -> String {
+        match content {
+            LanguageModelToolResultContent::Text(text) => text.to_string(),
+            other => panic!("expected text error, got: {other:?}"),
+        }
     }
 
     #[gpui::test]
@@ -6237,6 +6248,233 @@ mod tests {
             "task worktree {worktree_path:?} must stay under the default base {default_base:?}"
         );
         assert!(fs.is_dir(&worktree_path).await);
+    }
+
+    /// A project-local `git.worktree_directory` resolving outside the project
+    /// root creates the task worktree on disk outside the host project, and an
+    /// isolated subagent thread reads files from that worktree only: relative
+    /// paths resolve inside it and absolute host paths are denied.
+    #[gpui::test]
+    async fn test_task_worktree_outside_project_worktree_directory(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/root/proj"),
+            json!({
+                ".git": { "HEAD": "ref: refs/heads/main\n" },
+                ".zed": { "settings.json": r#"{ "git": { "worktree_directory": "../../outside" } }"# },
+                "file.txt": "host content",
+            }),
+        )
+        .await;
+
+        let dot_git = PathBuf::from(path!("/root/proj/.git"));
+        fs.with_git_state(&dot_git, true, |state| {
+            state.refs.insert("refs/heads/main".into(), "proj-sha".into());
+            state.refs.insert("HEAD".into(), "proj-sha".into());
+            state.branches.insert("main".into());
+        })
+        .unwrap();
+
+        let project = Project::test(fs.clone(), [path!("/root/proj").as_ref()], cx).await;
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        cx.run_until_parked();
+
+        let repo_root = PathBuf::from(path!("/root/proj"));
+        let task = multi_repo_task("TASK-OUTSIDE", AgentTaskStatus::Ready);
+        let worktree_path = cx
+            .update(|cx| {
+                ensure_task_worktree_with_policy(
+                    project.clone(),
+                    &task,
+                    None,
+                    None,
+                    None,
+                    Some(repo_root.clone()),
+                    cx,
+                )
+            })
+            .await
+            .expect("outside-project worktree_directory should create the task worktree");
+
+        let outside_base = PathBuf::from(path!("/outside/proj"));
+        assert!(
+            worktree_path.starts_with(&outside_base),
+            "task worktree {worktree_path:?} must be under the outside base {outside_base:?}"
+        );
+        assert!(
+            !worktree_path.starts_with(&PathBuf::from(path!("/root"))),
+            "task worktree {worktree_path:?} must live outside the project tree"
+        );
+        assert!(
+            worktree_path
+                .ends_with(format!("agent-task-{}", task.id))
+                && fs.is_dir(&worktree_path).await,
+            "task worktree {worktree_path:?} must exist on disk under agent-task-{}",
+            task.id
+        );
+
+        // Write a file into the created worktree in a fresh subdirectory so
+        // the worktree root itself is not clobbered.
+        fs.insert_tree(
+            worktree_path.join("docs"),
+            json!({ "notes.txt": "worktree content" }),
+        )
+        .await;
+        cx.run_until_parked();
+
+        let (worktree_entity, _) = project
+            .read_with(cx, |project, cx| project.find_worktree(&worktree_path, cx))
+            .expect("task worktree should be open in the project");
+        worktree_entity
+            .read_with(cx, |tree, _| tree.as_local().unwrap().scan_complete())
+            .await;
+        cx.run_until_parked();
+
+        let action_log = cx.new(|_| ActionLog::new(project.clone()));
+        let tool = Arc::new(ReadFileTool::new(project.clone(), action_log, true));
+
+        let thread = cx.update(|cx| {
+            let project_context = cx.new(|_cx| crate::ProjectContext::default());
+            let context_server_store = project.read(cx).context_server_store();
+            let context_server_registry =
+                cx.new(|cx| crate::tools::ContextServerRegistry::new(context_server_store, cx));
+            cx.new(|cx| {
+                let mut t = crate::Thread::new(
+                    project.clone(),
+                    project_context,
+                    context_server_registry,
+                    crate::Templates::new(),
+                    None,
+                    cx,
+                );
+                t.set_task_worktree(Some(worktree_path.clone()));
+                t
+            })
+        });
+
+        let (event_stream, _) = ToolCallEventStream::test_with_thread(&thread);
+
+        // A relative path reads the file from the task worktree, never the
+        // host repository checkout.
+        let result = cx
+            .update(|cx| {
+                let input = ReadFileToolInput {
+                    path: "docs/notes.txt".to_string(),
+                    start_line: None,
+                    end_line: None,
+                };
+                tool.clone()
+                    .run(ToolInput::resolved(input), event_stream.clone(), cx)
+            })
+            .await
+            .expect("relative path should read the task worktree file");
+        let content_str = match result {
+            LanguageModelToolResultContent::Text(text) => text,
+            other => panic!("expected text output, got: {other:?}"),
+        };
+        assert!(
+            content_str.contains("worktree content"),
+            "expected worktree content, got: {content_str}"
+        );
+        assert!(
+            !content_str.contains("host content"),
+            "must never read host repository content"
+        );
+
+        // An absolute host path is denied in the isolated thread.
+        let host_file_abs = PathBuf::from(path!("/root/proj")).join("file.txt");
+        let error = cx
+            .update(|cx| {
+                let input = ReadFileToolInput {
+                    path: host_file_abs.to_string_lossy().into_owned(),
+                    start_line: None,
+                    end_line: None,
+                };
+                tool.clone()
+                    .run(ToolInput::resolved(input), event_stream, cx)
+            })
+            .await
+            .expect_err("absolute host path must be denied in the isolated thread");
+        let err_text = tool_error_text(error);
+        assert!(
+            err_text.contains("is outside the isolated task worktree"),
+            "error message must name the allowed root: {err_text}"
+        );
+    }
+
+    /// An explicit project-local `git.worktree_directory` that keeps task
+    /// worktrees inside the open project worktree must fail closed through the
+    /// git worktree collision guard, leaving no directory and no registration.
+    #[gpui::test]
+    async fn test_task_worktree_explicit_setting_inside_open_worktree_collides(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/root/repo"),
+            json!({
+                ".git": { "HEAD": "ref: refs/heads/main\n" },
+                ".zed": { "settings.json": r#"{ "git": { "worktree_directory": "wt-inside" } }"# },
+            }),
+        )
+        .await;
+
+        let dot_git = PathBuf::from(path!("/root/repo/.git"));
+        fs.with_git_state(&dot_git, true, |state| {
+            state.refs.insert("refs/heads/main".into(), "repo-sha".into());
+            state.refs.insert("HEAD".into(), "repo-sha".into());
+            state.branches.insert("main".into());
+        })
+        .unwrap();
+
+        let project = Project::test(fs.clone(), [path!("/root/repo").as_ref()], cx).await;
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        cx.run_until_parked();
+
+        let repo_root = PathBuf::from(path!("/root/repo"));
+        let task = multi_repo_task("TASK-INSIDE-COLLIDE", AgentTaskStatus::Ready);
+        let expected_worktree_path =
+            task_worktree_path(&repo_root, "wt-inside", PathStyle::local(), &task.id)
+                .expect("worktree path must resolve");
+
+        let error = cx
+            .update(|cx| {
+                ensure_task_worktree_with_policy(
+                    project.clone(),
+                    &task,
+                    None,
+                    None,
+                    None,
+                    Some(repo_root.clone()),
+                    cx,
+                )
+            })
+            .await
+            .expect_err("a task worktree inside the open worktree must fail closed");
+
+        let message = error.to_string();
+        assert!(
+            message.contains("git worktree collision"),
+            "error must describe the collision, got: {message}"
+        );
+        assert!(
+            message.contains(&expected_worktree_path.display().to_string()),
+            "error must name the task worktree path, got: {message}"
+        );
+        assert!(
+            task_worktree_path_for_id(&task.id).is_none(),
+            "collision must unregister the task worktree"
+        );
+        assert!(
+            !fs.is_dir(&expected_worktree_path).await,
+            "created git worktree must be removed on collision"
+        );
     }
 
     #[gpui::test]
