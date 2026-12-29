@@ -11,9 +11,7 @@ use gpui::{
     Render, SharedString, Styled, Subscription, Task, TaskExt, WeakEntity, Window, actions,
 };
 use picker::{Picker, PickerDelegate, PickerEditorPosition};
-use project::{
-    Project, git_store::RepositoryEvent, repo_identity_path_if_local, worktrees_directory_for_repo,
-};
+use project::{Project, git_store::RepositoryEvent, repo_identity_path_if_local};
 use ui::{
     Button, CommonAnimationExt as _, Divider, HighlightedLabel, IconButton, KeyBinding, ListItem,
     ListItemSpacing, ListSubHeader, Tooltip, prelude::*,
@@ -26,8 +24,7 @@ use workspace::{
 
 use crate::notifications::show_error_toast;
 use crate::worktree_service::{
-    RemoteBranchName, WorktreeCreateTarget, resolve_worktree_directory_setting,
-    worktree_create_targets,
+    RemoteBranchName, WorktreeCreateTarget, managed_worktree_base_for_repo, worktree_create_targets,
 };
 use zed_actions::{
     CreateWorktree, NewWorktreeBranchTarget, OpenWorktreeInNewWindow, OpenWorktreeSetupTasks,
@@ -530,18 +527,15 @@ impl WorktreePickerDelegate {
         // `git.worktree_directory` so removal prunes empty ancestors under
         // the same base creation used. Fall back to the default behavior when
         // derivation fails.
-        let managed_base = {
-            let project = self.project.clone();
-            let (anchor_path, path_style) = {
-                let snapshot = repo.read(cx).snapshot();
-                (
-                    snapshot.linked_worktree_anchor_path().to_path_buf(),
-                    snapshot.path_style,
-                )
-            };
-            let setting = resolve_worktree_directory_setting(Some(&project), &anchor_path, cx);
-            worktrees_directory_for_repo(&anchor_path, &setting, path_style).ok()
+        let (anchor_path, path_style) = {
+            let snapshot = repo.read(cx).snapshot();
+            (
+                snapshot.linked_worktree_anchor_path().to_path_buf(),
+                snapshot.path_style,
+            )
         };
+        let managed_base =
+            managed_worktree_base_for_repo(Some(&self.project), &anchor_path, path_style, cx);
 
         self.deleting_worktree_paths.insert(path.clone());
         if self.hovered_delete_index == Some(ix) {
