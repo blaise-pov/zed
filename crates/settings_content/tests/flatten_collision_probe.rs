@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 const KNOWN_SHADOWED_KEYS: &[(&str, &str, &str)] = &[
     ("SettingsContent", "terminal", "project"),
     ("SettingsContent", "agent", "project"),
+    ("SettingsContent", "git", "project"),
 ];
 
 #[test]

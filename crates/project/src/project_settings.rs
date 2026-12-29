@@ -6,7 +6,7 @@ use fs::Fs;
 use futures::StreamExt as _;
 use git::repository::DEFAULT_WORKTREE_DIRECTORY;
 use gpui::{
-    AsyncApp, BorrowAppContext, Context, Entity, EventEmitter, Subscription, Task, WeakEntity,
+    App, AsyncApp, BorrowAppContext, Context, Entity, EventEmitter, Subscription, Task, WeakEntity,
 };
 use lsp::{DEFAULT_LSP_REQUEST_TIMEOUT_SECS, LanguageServerName};
 use paths::{
@@ -40,6 +40,7 @@ use util::{ResultExt, rel_path::RelPath, serde::default_true};
 use worktree::{PathChange, UpdatedEntriesSet, Worktree, WorktreeId};
 
 use crate::{
+    Project,
     environment::ProjectEnvironment,
     task_store::{TaskSettingsLocation, TaskStore},
     trusted_worktrees::{PathTrust, TrustedWorktrees, TrustedWorktreesEvent},
@@ -510,6 +511,9 @@ pub struct GitSettings {
     /// root, the project's directory name is automatically appended so that
     /// sibling repos don't collide.
     ///
+    /// Settable in user or project `.zed/settings.json`. The value must be a
+    /// relative path; absolute values are rejected.
+    ///
     /// Default: ../worktrees
     pub worktree_directory: String,
 }
@@ -603,6 +607,33 @@ impl GitSettings {
             Some(Duration::from_millis(self.inline_blame.delay_ms.0))
         } else {
             None
+        }
+    }
+}
+
+impl ProjectSettings {
+    /// Resolves the `git.worktree_directory` setting for the repository that
+    /// contains `anchor_path`.
+    ///
+    /// Uses project-local settings from the containing worktree when one
+    /// exists, falling back to the global setting otherwise. The anchor's
+    /// relative path is used so that nested `.zed/settings.json` directories
+    /// win over the worktree root.
+    pub fn worktree_directory_for_repo(project: &Project, anchor_path: &Path, cx: &App) -> String {
+        if let Some((worktree, rel_path)) = project.find_worktree(anchor_path, cx) {
+            let location = SettingsLocation {
+                worktree_id: worktree.read(cx).id(),
+                path: rel_path.as_ref(),
+            };
+            ProjectSettings::get(Some(location), cx)
+                .git
+                .worktree_directory
+                .clone()
+        } else {
+            ProjectSettings::get_global(cx)
+                .git
+                .worktree_directory
+                .clone()
         }
     }
 }
@@ -2058,6 +2089,84 @@ mod tests {
             let (_, project_settings) = local_settings.next().expect("local settings exist");
             assert!(project_settings.lsp.0.contains_key("${MY_VAR}"));
             assert!(!project_settings.lsp.0.contains_key("updated_val"));
+        });
+    }
+
+    #[gpui::test]
+    async fn test_worktree_directory_for_repo_global_fallback(cx: &mut TestAppContext) {
+        use crate::Project;
+        use serde_json::json;
+
+        let store = cx.update(SettingsStore::test);
+        cx.set_global(store);
+
+        let global_directory = cx.update(|cx| {
+            ProjectSettings::get_global(cx)
+                .git
+                .worktree_directory
+                .clone()
+        });
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            Path::new("/root"),
+            json!({
+                ".git": {},
+                "file.txt": "content",
+            }),
+        )
+        .await;
+
+        let project = Project::test(fs, [Path::new("/root")], cx).await;
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            // Anchor outside every worktree falls back to the global value.
+            assert_eq!(
+                ProjectSettings::worktree_directory_for_repo(
+                    &project.read(cx),
+                    Path::new("/elsewhere"),
+                    cx,
+                ),
+                global_directory
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_worktree_directory_for_repo_local_override(cx: &mut TestAppContext) {
+        use crate::Project;
+        use serde_json::json;
+
+        let store = cx.update(SettingsStore::test);
+        cx.set_global(store);
+
+        let local_directory = "../local-worktrees";
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            Path::new("/root"),
+            json!({
+                ".git": {},
+                ".zed": { "settings.json": format!(r#"{{ "git": {{ "worktree_directory": "{local_directory}" }} }}"#) },
+                "file.txt": "content",
+            }),
+        )
+        .await;
+
+        let project = Project::test(fs, [Path::new("/root")], cx).await;
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            // The containing worktree has a local override.
+            assert_eq!(
+                ProjectSettings::worktree_directory_for_repo(
+                    &project.read(cx),
+                    Path::new("/root"),
+                    cx,
+                ),
+                local_directory
+            );
         });
     }
 }

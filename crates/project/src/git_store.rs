@@ -1041,6 +1041,11 @@ impl GitStore {
         self.project = Some(project);
     }
 
+    /// The owning project, if the store has been attached to one.
+    pub fn project(&self) -> Option<WeakEntity<Project>> {
+        self.project.clone()
+    }
+
     pub fn init(client: &AnyProtoClient) {
         client.add_entity_request_handler(Self::handle_get_remotes);
         client.add_entity_request_handler(Self::handle_get_branches);
@@ -6319,10 +6324,11 @@ impl RepositorySnapshot {
         }
     }
 
-    /// The path that anchors a linked worktree's location: the main worktree
-    /// when one exists, otherwise the repository's identity path (relevant for
-    /// bare repositories), falling back to the common Git directory.
-    fn linked_worktree_anchor_path(&self) -> &Path {
+    /// The path that anchors a linked worktree's location: the main checkout
+    /// when one exists, otherwise the repository's local identity path
+    /// (relevant for bare repositories), falling back to the common Git
+    /// directory when the path style is not local.
+    pub fn linked_worktree_anchor_path(&self) -> &Path {
         self.main_worktree_abs_path()
             .or_else(|| repo_identity_path_if_local(&self.common_dir_abs_path, self.path_style))
             .unwrap_or(self.common_dir_abs_path.as_ref())
@@ -9587,6 +9593,15 @@ impl Repository {
     }
 
     pub fn remove_worktree(&mut self, path: PathBuf, force: bool) -> oneshot::Receiver<Result<()>> {
+        self.remove_worktree_with_managed_base(path, force, None)
+    }
+
+    pub fn remove_worktree_with_managed_base(
+        &mut self,
+        path: PathBuf,
+        force: bool,
+        managed_base: Option<PathBuf>,
+    ) -> oneshot::Receiver<Result<()>> {
         let id = self.id;
         let repository_anchor_path: Arc<Path> = self.linked_worktree_anchor_path().into();
         self.send_job(
@@ -9630,15 +9645,18 @@ impl Repository {
 
                         backend.remove_worktree(path.clone(), force).await?;
 
-                        let managed_worktree_base = cx.update(|cx| {
-                            let setting = &ProjectSettings::get_global(cx).git.worktree_directory;
-                            worktrees_directory_for_repo(
-                                &repository_anchor_path,
-                                setting,
-                                PathStyle::local(),
-                            )
-                            .log_err()
-                        });
+                        let managed_worktree_base = match managed_base {
+                            Some(base) => Some(base),
+                            None => cx.update(|cx| {
+                                let setting = &ProjectSettings::get_global(cx).git.worktree_directory;
+                                worktrees_directory_for_repo(
+                                    &repository_anchor_path,
+                                    setting,
+                                    PathStyle::local(),
+                                )
+                                .log_err()
+                            }),
+                        };
 
                         if let Some(managed_worktree_base) = managed_worktree_base {
                             remove_empty_managed_worktree_ancestors(

@@ -81,6 +81,10 @@ pub struct ProjectSettingsContent {
     /// The list of custom Git hosting providers.
     pub git_hosting_providers: Option<ExtendingVec<GitHostingProviderConfig>>,
 
+    /// Git settings declared in a project-local settings file. Merged into
+    /// the global git settings with per-key precedence over user settings.
+    pub git: Option<GitSettings>,
+
     /// Whether to disable all AI features in Zed.
     ///
     /// Default: false
@@ -93,7 +97,7 @@ pub struct ProjectSettingsContent {
 crate::fallible_options::flattened_deserialize!(ProjectSettingsContent {
     sections: { all_languages, worktree },
     options: {
-        terminal, context_server_timeout, load_direnv, git_hosting_providers, disable_ai, agent,
+        terminal, context_server_timeout, load_direnv, git_hosting_providers, git, disable_ai, agent,
     },
     defaults: { lsp, dap, context_servers },
 });
