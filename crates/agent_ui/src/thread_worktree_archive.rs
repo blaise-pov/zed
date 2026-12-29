@@ -170,17 +170,16 @@ pub fn build_root_plan(
             if !matches_target_connection(&project, cx) {
                 return None;
             }
-            let repo = project
+            let (repo, snapshot) = project
                 .read(cx)
                 .repositories(cx)
                 .values()
-                .find(|repo| {
+                .find_map(|repo| {
                     let snapshot = repo.read(cx).snapshot();
-                    snapshot.is_linked_worktree()
-                        && snapshot.work_directory_abs_path.as_ref() == path.as_path()
-                })
-                .cloned()?;
-            let snapshot = repo.read(cx).snapshot();
+                    (snapshot.is_linked_worktree()
+                        && snapshot.work_directory_abs_path.as_ref() == path.as_path())
+                        .then(|| (repo.clone(), snapshot))
+                })?;
             Some((project, snapshot, repo))
         })
         .next();
@@ -836,8 +835,21 @@ async fn remove_new_worktree_on_error(
     cx: &mut AsyncApp,
 ) {
     if created_new_worktree {
-        let rx = main_repo.update(cx, |repo, _cx| {
-            repo.remove_worktree(worktree_path.clone(), true)
+        let rx = main_repo.update(cx, |repo, cx| {
+            let (anchor_path, path_style) = {
+                let snapshot = repo.snapshot();
+                (
+                    snapshot.linked_worktree_anchor_path().to_path_buf(),
+                    snapshot.path_style,
+                )
+            };
+            let project = repo
+                .git_store()
+                .and_then(|git_store| git_store.read(cx).project().and_then(|p| p.upgrade()));
+            let managed_base = project.and_then(|project| {
+                worktrees_base_for_repo(&anchor_path, path_style, Some(&project), cx)
+            });
+            repo.remove_worktree_with_managed_base(worktree_path.clone(), true, managed_base)
         });
         rx.await.ok().and_then(|r| r.log_err());
     }

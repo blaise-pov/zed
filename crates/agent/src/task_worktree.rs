@@ -3214,12 +3214,10 @@ pub fn remove_orphan_worktree(
                     ),
                 })
             })??;
-        let managed_base = project.read_with(cx, |project, cx| {
-            derive_managed_worktree_base(project, &anchor_path, cx)
-        });
-
         if file_system.is_dir(&path).await {
-            let managed_base = managed_base.clone();
+            let managed_base = project.read_with(cx, |project, cx| {
+                derive_managed_worktree_base(project, &anchor_path, cx)
+            });
             let remove_task = repository.update(cx, |repository, _| {
                 repository.remove_worktree_with_managed_base(path.clone(), true, managed_base)
             });

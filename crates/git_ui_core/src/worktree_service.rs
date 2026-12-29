@@ -473,7 +473,7 @@ pub(crate) fn resolve_worktree_directory_setting(
 /// project-local (or global) `git.worktree_directory` setting. Returns `None`
 /// when the setting cannot be derived, so callers fall back to the default
 /// removal behavior.
-fn managed_worktree_base_for_repo(
+pub(crate) fn managed_worktree_base_for_repo(
     project: Option<&Entity<Project>>,
     anchor_path: &Path,
     path_style: PathStyle,
