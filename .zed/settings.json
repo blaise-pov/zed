@@ -1242,7 +1242,8 @@
                 "crates/sum_tree/**",
                 "crates/lsp/**",
                 "crates/worktree/**",
-                "crates/util/**"
+                "crates/util/**",
+                "assets/settings/default.json"
               ]
             },
             "write_file": {
@@ -1260,7 +1261,8 @@
                 "crates/sum_tree/**",
                 "crates/lsp/**",
                 "crates/worktree/**",
-                "crates/util/**"
+                "crates/util/**",
+                "assets/settings/default.json"
               ]
             },
             "terminal": {

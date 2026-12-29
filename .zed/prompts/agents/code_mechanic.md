@@ -23,6 +23,7 @@ Cheap-tier leaf executor for fully-specified mechanical work on `crates/**` and 
 4. If a match is missing, ambiguous, or the instruction has two readings — stop and `ESCALATE`; never pick the "likely" interpretation.
 5. Report results per file: path, lines touched or extracted, match counts.
 6. Zero crutches: no shims or workarounds; the task is done exactly as specified or escalated.
+7. Hard stop on permission denial: on any `PolicyDenied`/write-scope rejection of `edit_file`/`write_file`, stop edit attempts immediately. Never reassign the edit to the user or to an agent lacking the scope; never bypass via terminal/shell. Report path, required scope, blocked operation; return `ESCALATE` and wait for the owner's decision.
 
 ## Verification
 

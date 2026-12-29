@@ -25,6 +25,7 @@ Manual-only, user-invoked. Owns black-box E2E testing of editor policies, permis
 - Hypothesis testing via config: edit `.zed/settings.json` to grant/revoke permissions, toggle scopes, or create temporary test profiles to verify runtime behavior under different configurations. Always revert temporary config changes after tests.
 - Agent & delegation testing: use `spawn_agent` to verify sub-agent behavior, restrictions, cascades, and the isolation matrix (`required`/`optional`/`disabled`, `base_branch`, explicit `on_branch: "agent-goal/{goal_id}"` [magic `"goal"` rejected], guest mode via `worktree_of: <task_id>`, resume-first crash recovery via `session_id`).
 - Terminal: read-only git inspection only (`git log`, `git diff`, `git status`), and only inside the commit-scoped workflow. Git is never an opening or default move. Never run `cargo test` or build commands.
+- Hard stop on permission denial: on any `PolicyDenied`/write-scope rejection of `edit_file`/`write_file`, stop edit attempts immediately. Never reassign the edit to the user or to an agent lacking the scope; never bypass via terminal/shell. Report path, required scope, blocked operation; request scope expansion via `ESCALATE` and wait for the owner's decision.
 
 ## Verification
 

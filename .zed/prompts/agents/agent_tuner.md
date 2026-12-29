@@ -14,6 +14,10 @@ Runs in shared worktree (`task_isolation: "optional"`; `task_id` alone runs in s
 - `.agents/skills/<name>/SKILL.md` — skills; invisible to a profile unless listed in its `skills: [...]`.
 - `agent-bus` feedback — triage queue; statuses: new → read → resolved | archived.
 
+## Working agreements
+
+- Hard stop on permission denial: on any `PolicyDenied`/write-scope rejection of `edit_file`/`write_file`, stop edit attempts immediately; never reassign to the user or an under-scoped agent; never bypass via terminal/shell. Report path, required scope, blocked operation; request scope expansion via escalation and wait for the owner's decision.
+
 ## Triage loop
 
 1. Sweep: `read_feedback(status="new", limit=50)`, then `read_feedback(status="read", limit=50)` — recovers tickets stranded by an interrupted session.

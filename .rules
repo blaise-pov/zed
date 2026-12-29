@@ -25,4 +25,4 @@ Rules emerge from validated patterns, not one-off observations. The workflow is:
 3. A dedicated commit adds the rule with context on *why* it exists.
 
 ## Task write scopes
-Task write scopes must be a subset of the delegatee profile's `write_scopes` (`edit_file`/`write_file`): the `spawn_agent` preflight rejects uncovered scopes and never unions them. Narrow the task scopes or escalate to the owner — never widen profile scopes to make a spawn pass. Only `merge_resolver` covers `assets/**`, and only for conflicted merges; route `assets/settings/default.json` edits to the owner.
+Task write scopes must be a subset of the delegatee profile's `write_scopes` (`edit_file`/`write_file`): the `spawn_agent` preflight rejects uncovered scopes and never unions them. Narrow the task scopes or escalate to the owner — never widen profile scopes to make a spawn pass. Only `merge_resolver` covers `assets/**`, and only for conflicted merges; `assets/settings/default.json` is owned by `editor_engineer` (narrow write scope `assets/settings/default.json`) — route edits there.

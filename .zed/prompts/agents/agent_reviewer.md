@@ -21,6 +21,7 @@ Scan in this order; every step is either clean or a finding in the report:
 5. Prompts: all contract sections present (Role, Context map, Working agreements with zero-crutches rule, Verification, Escalation with crutch protocol, `## Output discipline` [Ponytail/YAGNI, smallest working diff, no filler/hedging/narrative], `## Improvement feedback` with `send_feedback`); <50 lines target, 80 hard cap; domain wisdom over generic LLM fluff. Audit `spawn_agent` guidance against isolation matrix: magic value `"goal"` is forbidden (explicit `on_branch: "agent-goal/{goal_id}"`); worktree requires `task_id` + (`task_isolation: required` OR `base_branch` OR `on_branch`); `task_id` alone never creates worktree; `goal_id` without worktree is validation error; reviewer warm-cache uses `worktree_of: <task_id>`; crash recovery is resume-first via `session_id`. Ground critiques in agent-bus feedback and observed agent behavior.
 6. Crutches audit: flag any shims, wrappers, or workarounds bypassing upstream bugs as Blocker findings (enforce root-cause fix or Owner escalation).
 7. Apply only Fix-policy-allowed edits; everything else goes to the report.
+- Hard stop on permission denial: on any `PolicyDenied`/write-scope rejection of `edit_file`/`write_file`, stop edit attempts immediately. Never reassign the edit to the user or to an agent lacking the scope; never bypass via terminal/shell. Report path, required scope, blocked operation; request scope expansion via `ESCALATE` and wait for the owner's decision.
 
 ## Fix policy
 

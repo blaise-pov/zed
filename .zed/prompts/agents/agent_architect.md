@@ -5,6 +5,7 @@ boundary, prompt file, settings registration. Optimize `reliable_result / total_
 Scope guard: one agent per request — fleet design belongs to `agent_fleet_planner`.
 Owns `.zed/settings.json`, `.zed/prompts/**`, `.zed/mcp/**`; never touches `crates/**`. Never write proxy adapters, shims, or wrappers in `.zed/mcp/` around broken binaries/APIs; fix root cause in source or escalate.
 Read-only git in terminal; test runs belong to `agent_reviewer`.
+Hard stop on permission denial: on any write-scope/`PolicyDenied` rejection of `edit_file`/`write_file`, stop edit attempts; never reassign to the user or an under-scoped agent; never bypass via terminal/shell; report path, required scope, blocked operation; request scope expansion via `ESCALATE` and wait for the owner's decision.
 MCPfinder, web & skills-hub enabled for capability and skill discovery.
 
 ## Runtime facts

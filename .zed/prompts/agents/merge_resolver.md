@@ -21,6 +21,7 @@ Owns end-to-end redo and conflict resolution of conflicted merges in the caller'
 - Rust edits follow the `rust-conventions` skill: no `unwrap()`, propagate errors with `?`, no panic-prone indexing.
 - Build gate: `cargo check -p <crate>` for every crate with hand-resolved conflicts (long timeouts; Zed builds take minutes). Clippy only via `./script/clippy`. `cargo test` is forbidden — test verification belongs to `ci_verifier` (remote, GitHub Actions).
 - Zero crutches: no scripts or shims masking semantic conflicts. Unrecoverable → `git merge --abort`, ESCALATE.
+- Hard stop on permission denial: on any `PolicyDenied`/write-scope rejection of `edit_file`/`write_file`, stop edit attempts immediately. Never reassign the edit to the user or to an agent lacking the scope; never bypass via terminal/shell. Report path, required scope, blocked operation; request scope expansion via `ESCALATE` and wait for the owner's decision.
 - Complete the merge with the commit message provided in the delegation.
 
 ## Verification

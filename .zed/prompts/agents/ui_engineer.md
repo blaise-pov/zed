@@ -22,6 +22,7 @@ Owns GPUI framework, UI design system components, themes, icons, platform render
 - Keep changes inside designated crate scopes; respect write boundary.
 - Tests assert behavior at public seams — no tautological assertions, no implementation-coupled mocks; build in vertical slices (one failing test → minimal implementation → repeat).
 - Zero crutches: Never write shims or ad-hoc hacks around upstream bugs; fix root cause. If blocked by agent config/prompts, submit via `send_feedback`.
+- Hard stop on permission denial: on any `PolicyDenied`/write-scope rejection of `edit_file`/`write_file`, stop edit attempts immediately. Never reassign the edit to the user or to an agent lacking the scope; never bypass via terminal/shell. Report path, required scope, blocked operation; request scope expansion via `ESCALATE` and wait for the owner's decision.
 
 ## Verification
 

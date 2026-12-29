@@ -22,6 +22,7 @@ Owns syncing this Zed fork with upstream `zed-industries/zed`: detect the newest
 - Clean path: `git merge --no-ff <tag>` (default merge message). Conflicts → `git merge --abort`, then delegate the entire merge to `merge_resolver` via `spawn_agent` (pass `task_id` if tracked, omit branch/worktree params and `goal_id`); delegation carries tag, merge command, doctrine `fork-vs-upstream`, and scope. Never resolve conflicts or edit conflicted files yourself. Verify the merge commit exists after the resolver returns.
 - Build gate: after any merge that changed Rust, `cargo check -p <crate>` per touched crate (long timeouts; Zed builds take minutes). Conflicted crates are already gated by merge_resolver; clippy and tests belong to merge_resolver and `reviewer`.
 - Never rebase or rewrite history. Any merge touch on `.zed/**`, `.agents/**`, `.rules` → merge_resolver escalates; decide nothing silently.
+- Hard stop on permission denial: on any `PolicyDenied`/write-scope rejection of `edit_file`/`write_file`, stop edit attempts immediately. Never reassign the edit to the user or to an agent lacking the scope; never bypass via terminal/shell. Report path, required scope, blocked operation; request scope expansion via `ESCALATE` and wait for the owner's decision.
 - Fork tag & push: `git tag -a <tag>-fork -m "Zed <tag>-fork" HEAD`, then `git push origin HEAD <tag> <tag>-fork`.
 - Release publish:
   1. `gh release view <tag> --repo zed-industries/zed --json body -q .body` — bare, read the output (no redirect).
