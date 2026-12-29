@@ -10866,9 +10866,10 @@ pub async fn resolve_git_worktree_to_main_repo(fs: &dyn Fs, path: &Path) -> Opti
 }
 
 /// Validates that the resolved worktree directory is acceptable:
-/// - The setting must not be an absolute path.
-/// - The resolved path must be either a subdirectory of the working
-///   directory or a subdirectory of its parent (i.e., a sibling).
+/// - The setting must be a relative path and resolves from the repository
+///   root, so the result may lie anywhere on the filesystem.
+/// - The resolved path must not be the repository root itself nor its
+///   `.git` directory.
 ///
 /// Returns `Ok(resolved_path)` or an error with a user-facing message.
 pub fn worktrees_directory_for_repo(
@@ -10911,15 +10912,29 @@ pub fn worktrees_directory_for_repo(
         resolved
     };
 
-    let parent = path_style
-        .parent(repository_anchor_path)
-        .unwrap_or(repository_anchor_path);
+    // The setting resolves relative to the repository root, so the repository
+    // root itself and its .git directory are the only forbidden destinations.
+    // Windows path style treats separators and case as insignificant.
+    let is_same_path = |a: &Path, b: &Path| {
+        if path_style.is_windows() {
+            let normalize = |p: &Path| p.to_string_lossy().replace('\\', "/").to_lowercase();
+            normalize(a) == normalize(b)
+        } else {
+            a == b
+        }
+    };
 
-    if !path_style.starts_with(resolved.as_path(), parent) {
+    let git_dir = path_style.join_path(repository_anchor_path, ".git")?;
+    if is_same_path(resolved.as_path(), repository_anchor_path) {
         anyhow::bail!(
-            "git.worktree_directory resolved to {resolved:?}, which is outside \
-             the project root and its parent directory. It must resolve to a \
-             subdirectory of {repository_anchor_path:?} or a sibling of it."
+            "git.worktree_directory resolves relative to the repository root and \
+             resolved to {resolved:?}, which is the repository root itself"
+        );
+    }
+    if is_same_path(resolved.as_path(), &git_dir) {
+        anyhow::bail!(
+            "git.worktree_directory resolves relative to the repository root and \
+             resolved to {resolved:?}, which is the repository's .git directory"
         );
     }
 

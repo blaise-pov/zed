@@ -1287,10 +1287,65 @@ mod git_worktrees {
             .unwrap_err();
         assert!(err.to_string().contains("must be a relative path"));
 
-        // Invalid: escapes too far up
-        let err = worktrees_directory_for_repo(work_dir, "../../other-project/wt", PathStyle::Unix)
-            .unwrap_err();
-        assert!(err.to_string().contains("outside"));
+        // Valid: escapes above the project root; the repo name is appended
+        assert_eq!(
+            worktrees_directory_for_repo(work_dir, "../../other-project/wt", PathStyle::Unix)
+                .unwrap(),
+            PathBuf::from("/other-project/wt/my-project")
+        );
+
+        // Invalid: resolves to the repository's .git directory
+        let err = worktrees_directory_for_repo(work_dir, ".git", PathStyle::Unix).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("which is the repository's .git directory")
+        );
+        assert!(err.to_string().contains("/code/my-project/.git"));
+
+        // Invalid: resolves to the repository root itself
+        let err = worktrees_directory_for_repo(work_dir, ".", PathStyle::Unix).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("which is the repository root itself")
+        );
+
+        // Invalid: resolves to the repository root itself
+        let err = worktrees_directory_for_repo(work_dir, "foo/..", PathStyle::Unix).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("which is the repository root itself")
+        );
+
+        // Windows path style variants of the rejections above; the anchor
+        // intentionally mixes `/` and `\` separators.
+        let windows_anchor = Path::new(r"C:\Users/user/dev\lsp-tests");
+
+        let err =
+            worktrees_directory_for_repo(windows_anchor, ".git", PathStyle::Windows).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("which is the repository's .git directory")
+        );
+
+        let err =
+            worktrees_directory_for_repo(windows_anchor, ".", PathStyle::Windows).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("which is the repository root itself")
+        );
+
+        let err =
+            worktrees_directory_for_repo(windows_anchor, "foo/..", PathStyle::Windows).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("which is the repository root itself")
+        );
+
+        // Valid: escaping the root still works on Windows
+        assert!(
+            worktrees_directory_for_repo(windows_anchor, "../worktrees", PathStyle::Windows)
+                .is_ok()
+        );
     }
 
     #[test]
