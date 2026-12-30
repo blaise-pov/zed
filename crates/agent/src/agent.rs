@@ -8,6 +8,7 @@ pub mod outline;
 mod pattern_extraction;
 mod sandboxing;
 pub mod task_worktree;
+pub mod task_worktree_placement;
 pub mod task_worktree_status;
 mod templates;
 #[cfg(test)]
@@ -12699,6 +12700,12 @@ mod internal_tests {
     /// Returns the fake provider that serves the registry's default model.
     fn init_test(cx: &mut TestAppContext) -> Arc<FakeLanguageModelProvider> {
         env_logger::try_init().ok();
+        crate::task_worktree_placement::set_data_dir_override_for_tests(Some(
+            crate::task_worktree_placement::default_test_data_dir(),
+        ));
+        crate::task_worktree_placement::set_home_dir_override_for_tests(Some(
+            crate::task_worktree_placement::default_test_home_dir(),
+        ));
         cx.update(|cx| {
             let settings_store = SettingsStore::test(cx);
             cx.set_global(settings_store);
@@ -14433,19 +14440,23 @@ mod internal_tests {
             )
             .await
             .expect("dedicated worktree should be created in the profile repository");
-        assert_eq!(
-            worktree_path.parent().and_then(|parent| parent.file_name()),
-            repo_b.file_name(),
-            "worktree {worktree_path:?} must be grouped under the profile repository"
-        );
-        let expected_worktree_path = umbrella_path
+        let path_style = util::paths::PathStyle::local();
+        let workspace_slug = crate::task_worktree_placement::slug_for_path(&repo_a, path_style);
+        let repo_slug = crate::task_worktree_placement::slug_for_path(&repo_b, path_style);
+        let expected_worktree_path = crate::task_worktree_placement::task_worktree_data_dir()
             .join("worktrees")
-            .join("repo_b")
+            .join(workspace_slug)
+            .join(&repo_slug)
             .join("agent-task-TASK-PROFILE-REPO");
         assert_eq!(
             util::paths::normalize_lexically(&worktree_path).ok().as_deref(),
             util::paths::normalize_lexically(&expected_worktree_path).ok().as_deref(),
-            "worktree {worktree_path:?} must be the dedicated task worktree under repo_b"
+            "worktree {worktree_path:?} must be the dedicated task worktree under repo_b's slug"
+        );
+        assert_eq!(
+            worktree_path.parent().and_then(|parent| parent.file_name()),
+            Some(std::ffi::OsStr::new(&repo_slug)),
+            "worktree {worktree_path:?} must be grouped under the profile repository slug"
         );
         assert!(fs.is_dir(&worktree_path).await);
 

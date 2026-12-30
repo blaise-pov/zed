@@ -65,6 +65,12 @@ use test_tools::*;
 pub(crate) fn init_test(cx: &mut TestAppContext) -> Arc<FakeLanguageModelProvider> {
     crate::task_worktree::reset_registry_for_tests();
     crate::agent_task_store::reset_registry_for_tests();
+    crate::task_worktree_placement::set_data_dir_override_for_tests(Some(
+        crate::task_worktree_placement::default_test_data_dir(),
+    ));
+    crate::task_worktree_placement::set_home_dir_override_for_tests(Some(
+        crate::task_worktree_placement::default_test_home_dir(),
+    ));
     cx.update(|cx| {
         let settings_store = SettingsStore::test(cx);
         cx.set_global(settings_store);

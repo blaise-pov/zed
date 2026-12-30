@@ -9649,6 +9649,11 @@ impl Repository {
                             Some(base) => Some(base),
                             None => cx.update(|cx| {
                                 let setting = &ProjectSettings::get_global(cx).git.worktree_directory;
+                                let setting = if setting.is_empty() {
+                                    git::repository::DEFAULT_WORKTREE_DIRECTORY
+                                } else {
+                                    setting.as_str()
+                                };
                                 worktrees_directory_for_repo(
                                     &repository_anchor_path,
                                     setting,
@@ -10865,11 +10870,83 @@ pub async fn resolve_git_worktree_to_main_repo(fs: &dyn Fs, path: &Path) -> Opti
     Some(repo_identity_path(&common_dir, PathStyle::local()).to_path_buf())
 }
 
-/// Validates that the resolved worktree directory is acceptable:
-/// - The setting must be a relative path and resolves from the repository
-///   root, so the result may lie anywhere on the filesystem.
-/// - The resolved path must not be the repository root itself nor its
-///   `.git` directory.
+/// Parses the `git.worktree_directory` setting into a destination directory.
+///
+/// The setting may be:
+/// - empty, which is an error;
+/// - `~` or `~/<rest>` / `~\<rest>`, expanded against `home`;
+/// - absolute: `/<path>` on Unix; a drive path (`D:\`, `D:/`) or a UNC path
+///   (`\\server\share`) on Windows. Absolute values are returned as
+///   normalized absolute paths, never joined onto the anchor.
+/// - relative: joined onto `repository_anchor_path`. The exact value `..`
+///   (after trimming trailing separators) is rejected.
+///
+/// Both `/` and `\` are treated as separators everywhere. No destination is
+/// rejected beyond the `..` rule: callers own any further handling. This
+/// function never appends the repository's directory name.
+pub fn parse_worktree_directory_setting(
+    repository_anchor_path: &Path,
+    worktree_directory_setting: &str,
+    home: &Path,
+    path_style: PathStyle,
+) -> Result<PathBuf> {
+    if worktree_directory_setting.is_empty() {
+        anyhow::bail!("git.worktree_directory must not be empty");
+    }
+
+    let value = worktree_directory_setting;
+    let expanded = if value == "~" {
+        Some(home.to_path_buf())
+    } else if let Some(rest) = value.strip_prefix("~/").or_else(|| value.strip_prefix("~\\")) {
+        Some(home.join(rest))
+    } else {
+        None
+    };
+    if let Some(expanded) = expanded {
+        return Ok(match path_style {
+            PathStyle::Windows => normalize_path(&expanded),
+            PathStyle::Unix => expanded,
+        });
+    }
+
+    let is_absolute = match path_style {
+        PathStyle::Unix => value.starts_with('/'),
+        PathStyle::Windows => {
+            let bytes = value.as_bytes();
+            value.starts_with("\\\\")
+                || (bytes.len() >= 3
+                    && bytes[0].is_ascii_alphabetic()
+                    && bytes[1] == b':'
+                    && (bytes[2] == b'\\' || bytes[2] == b'/'))
+        }
+    };
+    if is_absolute {
+        let path = Path::new(value);
+        return Ok(match path_style {
+            PathStyle::Unix => path.to_path_buf(),
+            PathStyle::Windows => normalize_path(path),
+        });
+    }
+
+    let trimmed = value.trim_end_matches(['/', '\\']);
+    if trimmed == ".." {
+        anyhow::bail!("git.worktree_directory must not be \"..\" (use \"../some-name\" instead)");
+    }
+
+    let joined = path_style.join_path(repository_anchor_path, trimmed)?;
+    Ok(if path_style.is_posix() {
+        joined
+    } else {
+        normalize_path(&joined)
+    })
+}
+
+/// Resolves the worktree directory for the UI linked-worktree flow.
+///
+/// Parses the setting with [`parse_worktree_directory_setting`] and then
+/// applies the sibling-name rule: when the resolved directory lies outside
+/// `repository_anchor_path`, the repository's directory name is appended so
+/// sibling repos don't collide.
 ///
 /// Returns `Ok(resolved_path)` or an error with a user-facing message.
 pub fn worktrees_directory_for_repo(
@@ -10877,30 +10954,12 @@ pub fn worktrees_directory_for_repo(
     worktree_directory_setting: &str,
     path_style: PathStyle,
 ) -> Result<PathBuf> {
-    // Check the original setting before trimming, since a path like "///"
-    // is absolute but becomes "" after stripping trailing separators.
-    // Use `has_root` here because `/tmp/worktrees` is also not a relative path
-    if path_style.has_root(Path::new(worktree_directory_setting)) {
-        anyhow::bail!(
-            "git.worktree_directory must be a relative path, got: {worktree_directory_setting:?}"
-        );
-    }
-
-    if worktree_directory_setting.is_empty() {
-        anyhow::bail!("git.worktree_directory must not be empty");
-    }
-
-    let trimmed = worktree_directory_setting.trim_end_matches(['/', '\\']);
-    if trimmed == ".." {
-        anyhow::bail!("git.worktree_directory must not be \"..\" (use \"../some-name\" instead)");
-    }
-
-    let joined = path_style.join_path(repository_anchor_path, trimmed)?;
-    let resolved = if path_style.is_posix() {
-        joined
-    } else {
-        normalize_path(&joined)
-    };
+    let resolved = parse_worktree_directory_setting(
+        repository_anchor_path,
+        worktree_directory_setting,
+        home_dir(),
+        path_style,
+    )?;
     let resolved = if path_style.starts_with(resolved.as_path(), repository_anchor_path) {
         resolved
     } else if let Some(repo_dir_name) = path_style
@@ -10911,32 +10970,6 @@ pub fn worktrees_directory_for_repo(
     } else {
         resolved
     };
-
-    // The setting resolves relative to the repository root, so the repository
-    // root itself and its .git directory are the only forbidden destinations.
-    // Windows path style treats separators and case as insignificant.
-    let is_same_path = |a: &Path, b: &Path| {
-        if path_style.is_windows() {
-            let normalize = |p: &Path| p.to_string_lossy().replace('\\', "/").to_lowercase();
-            normalize(a) == normalize(b)
-        } else {
-            a == b
-        }
-    };
-
-    let git_dir = path_style.join_path(repository_anchor_path, ".git")?;
-    if is_same_path(resolved.as_path(), repository_anchor_path) {
-        anyhow::bail!(
-            "git.worktree_directory resolves relative to the repository root and \
-             resolved to {resolved:?}, which is the repository root itself"
-        );
-    }
-    if is_same_path(resolved.as_path(), &git_dir) {
-        anyhow::bail!(
-            "git.worktree_directory resolves relative to the repository root and \
-             resolved to {resolved:?}, which is the repository's .git directory"
-        );
-    }
 
     Ok(resolved)
 }
@@ -12379,6 +12412,99 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(fs.load(&path).await.unwrap(), "*.log\nbuild/\n");
+    }
+
+    #[test]
+    fn test_parse_worktree_directory_setting() {
+        let anchor = Path::new("/code/my-project");
+        let home = Path::new("/home/zed");
+
+        // Empty and exact ".." are rejected.
+        let err = parse_worktree_directory_setting(anchor, "", home, PathStyle::Unix)
+            .unwrap_err();
+        assert_eq!(err.to_string(), "git.worktree_directory must not be empty");
+        let err = parse_worktree_directory_setting(anchor, "..", home, PathStyle::Unix)
+            .unwrap_err();
+        assert!(err.to_string().contains("must not be \"..\""));
+
+        // Unix absolute.
+        assert_eq!(
+            parse_worktree_directory_setting(anchor, "/x", home, PathStyle::Unix).unwrap(),
+            PathBuf::from("/x")
+        );
+
+        // Windows absolute drive and UNC forms.
+        let win_anchor = Path::new(r"C:\code\my-project");
+        let win_home = Path::new(r"C:\Users\zed");
+        assert_eq!(
+            parse_worktree_directory_setting(win_anchor, r"D:\x", win_home, PathStyle::Windows)
+                .unwrap(),
+            PathBuf::from(r"D:\x")
+        );
+        assert_eq!(
+            parse_worktree_directory_setting(win_anchor, "D:/x", win_home, PathStyle::Windows)
+                .unwrap(),
+            PathBuf::from(r"D:\x")
+        );
+        assert_eq!(
+            parse_worktree_directory_setting(
+                win_anchor,
+                r"\\srv\share\x",
+                win_home,
+                PathStyle::Windows
+            )
+            .unwrap(),
+            PathBuf::from(r"\\srv\share\x")
+        );
+
+        // Tilde expands against the injected home directory.
+        assert_eq!(
+            parse_worktree_directory_setting(anchor, "~/x", home, PathStyle::Unix).unwrap(),
+            PathBuf::from("/home/zed/x")
+        );
+        assert_eq!(
+            parse_worktree_directory_setting(anchor, "~", home, PathStyle::Unix).unwrap(),
+            PathBuf::from("/home/zed")
+        );
+        assert_eq!(
+            parse_worktree_directory_setting(anchor, r"~\x", home, PathStyle::Unix).unwrap(),
+            PathBuf::from("/home/zed/x")
+        );
+
+        // Relative values are joined onto the anchor.
+        assert_eq!(
+            parse_worktree_directory_setting(anchor, "wt", home, PathStyle::Unix).unwrap(),
+            PathBuf::from("/code/my-project/wt")
+        );
+
+        // Trailing separators are trimmed.
+        assert_eq!(
+            parse_worktree_directory_setting(anchor, "wt/", home, PathStyle::Unix).unwrap(),
+            PathBuf::from("/code/my-project/wt")
+        );
+        assert_eq!(
+            parse_worktree_directory_setting(anchor, r"wt\", home, PathStyle::Unix).unwrap(),
+            PathBuf::from("/code/my-project/wt")
+        );
+        assert_eq!(
+            parse_worktree_directory_setting(win_anchor, r"wt\", win_home, PathStyle::Windows)
+                .unwrap(),
+            PathBuf::from(r"C:\code\my-project\wt")
+        );
+
+        // Repeated separators are collapsed and mixed separators accepted.
+        assert_eq!(
+            parse_worktree_directory_setting(win_anchor, "a//b\\c/", win_home, PathStyle::Windows)
+                .unwrap(),
+            PathBuf::from(r"C:\code\my-project\a\b\c")
+        );
+
+        // The repository directory name is never appended by the parser.
+        assert_eq!(
+            parse_worktree_directory_setting(anchor, "../worktrees", home, PathStyle::Unix)
+                .unwrap(),
+            PathBuf::from("/code/worktrees")
+        );
     }
 
     #[test]

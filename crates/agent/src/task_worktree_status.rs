@@ -9,13 +9,13 @@ use git::repository::GitRepository;
 use gpui::{App, Context, Entity, Task};
 use parking_lot::Mutex;
 use project::Project;
-use project::git_store::worktrees_directory_for_repo;
 use serde::{Deserialize, Serialize};
 use util::ResultExt as _;
 
 use crate::agent_task::{AgentGoalSummary, AgentTaskId, AgentTaskSummary};
 use crate::task_worktree::{
-    normalize_goal_id, system_git_binary, task_worktree_context, task_worktree_path,
+    canonical_placement, canonical_repo_base, normalize_goal_id, system_git_binary,
+    task_worktree_context, task_worktree_path_for_id,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -144,16 +144,28 @@ pub fn snapshot_with_cache(
             .iter()
             .find(|task| crate::task_worktree::task_worktree_path_for_id(&task.id).is_some())
             .map(|task| task.id.clone());
-        let (anchor_path, path_style, worktree_setting, file_system) =
+        let (anchor_path, workspace_root, path_style, worktree_setting, file_system) =
             project.update(cx, |project, cx| {
-                let (_repository, anchor_path, path_style, worktree_setting, file_system) =
-                    match recorded_task_id.as_ref() {
-                        Some(task_id) => crate::task_worktree::task_worktree_context_for_task(
-                            project, task_id, cx,
-                        )?,
-                        None => task_worktree_context(project, None, cx)?,
-                    };
-                anyhow::Ok((anchor_path, path_style, worktree_setting, file_system))
+                let (
+                    _repository,
+                    anchor_path,
+                    workspace_root,
+                    path_style,
+                    worktree_setting,
+                    file_system,
+                ) = match recorded_task_id.as_ref() {
+                    Some(task_id) => crate::task_worktree::task_worktree_context_for_task(
+                        project, task_id, cx,
+                    )?,
+                    None => task_worktree_context(project, None, cx)?,
+                };
+                anyhow::Ok((
+                    anchor_path,
+                    workspace_root,
+                    path_style,
+                    worktree_setting,
+                    file_system,
+                ))
             })?;
 
         let dot_git = anchor_path.join(".git");
@@ -273,7 +285,14 @@ pub fn snapshot_with_cache(
             });
         }
 
-        let base_dir = worktrees_directory_for_repo(&anchor_path, &worktree_setting, path_style)?;
+        let repo_base_dir = canonical_repo_base(
+            &file_system,
+            &workspace_root,
+            &anchor_path,
+            &worktree_setting,
+            path_style,
+        )
+        .await?;
         let mut tasks_map = HashMap::new();
         let mut orphan_worktrees = Vec::new();
 
@@ -282,9 +301,9 @@ pub fn snapshot_with_cache(
             .map(|task| task.id.as_str().to_string())
             .collect();
 
-        let disk_task_entries = if file_system.is_dir(&base_dir).await {
+        let disk_task_entries = if file_system.is_dir(&repo_base_dir).await {
             let mut disk_task_entries = HashMap::new();
-            let mut dir_stream = file_system.read_dir(&base_dir).await?;
+            let mut dir_stream = file_system.read_dir(&repo_base_dir).await?;
             while let Some(entry_result) = dir_stream.next().await {
                 let entry_path = entry_result?;
                 if let Some(file_name) = entry_path.file_name().and_then(|name| name.to_str()) {
@@ -309,8 +328,23 @@ pub fn snapshot_with_cache(
         };
 
         for task in &tasks {
-            let worktree_path =
-                task_worktree_path(&anchor_path, &worktree_setting, path_style, &task.id)?;
+            // Prefer the path recorded at creation; re-derive canonically only
+            // when the task has no registry record yet.
+            let worktree_path = match task_worktree_path_for_id(&task.id) {
+                Some(path) => path,
+                None => {
+                    let (_, path) = canonical_placement(
+                        &file_system,
+                        &workspace_root,
+                        &anchor_path,
+                        &worktree_setting,
+                        path_style,
+                        &task.id,
+                    )
+                    .await?;
+                    path
+                }
+            };
             let exists_on_disk = disk_task_entries.contains_key(task.id.as_str());
 
             let (branch, branch_exists) = if let Some((canonical_branch, _tip_sha)) =
@@ -387,7 +421,7 @@ impl TaskWorktreeStatus {
     }
 
     pub fn cached_repo(&self, cx: &App) -> Option<Arc<dyn GitRepository>> {
-        let (_repository, anchor_path, _path_style, _worktree_setting, file_system) =
+        let (_repository, anchor_path, _workspace_root, _path_style, _worktree_setting, file_system) =
             task_worktree_context(self.project.read(cx), None, cx).log_err()?;
         let dot_git = anchor_path.join(".git");
         let cache_key = RepoCacheKey::new(&dot_git, &file_system);
@@ -492,9 +526,29 @@ mod tests {
     use super::*;
     use crate::agent_task::{AgentGoalStatus, AgentTaskStatus};
 
+    fn default_repo_base_for_test_root() -> PathBuf {
+        let path_style = util::paths::PathStyle::local();
+        // The project's visible worktree abs path is drive-qualified on Windows.
+        #[cfg(target_os = "windows")]
+        let root = std::path::PathBuf::from(r"C:\root");
+        #[cfg(not(target_os = "windows"))]
+        let root = std::path::PathBuf::from("/root");
+        let slug = crate::task_worktree_placement::slug_for_path(&root, path_style);
+        crate::task_worktree_placement::default_test_data_dir()
+            .join("worktrees")
+            .join(&slug)
+            .join(slug)
+    }
+
     fn init_test(cx: &mut TestAppContext) {
         crate::task_worktree::reset_registry_for_tests();
         clear_repo_cache();
+        crate::task_worktree_placement::set_data_dir_override_for_tests(Some(
+            crate::task_worktree_placement::default_test_data_dir(),
+        ));
+        crate::task_worktree_placement::set_home_dir_override_for_tests(Some(
+            crate::task_worktree_placement::default_test_home_dir(),
+        ));
         cx.update(|cx| {
             let settings_store = SettingsStore::test(cx);
             cx.set_global(settings_store);
@@ -518,7 +572,7 @@ mod tests {
         .await;
 
         fs.insert_tree(
-            path!("/worktrees/root"),
+            default_repo_base_for_test_root(),
             json!({
                 "agent-task-TASK-1": {
                     "file.rs": "fn main() {}"
@@ -1006,7 +1060,7 @@ mod tests {
 
         // Now create worktree on disk
         fs.insert_tree(
-            path!("/worktrees/root"),
+            default_repo_base_for_test_root(),
             json!({
                 "agent-task-TASK-1": {
                     "file.rs": "fn main() {}"

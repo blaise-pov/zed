@@ -89,7 +89,8 @@ fn archived_worktree_ref_name(id: i64) -> String {
 /// settings first, falling back to the global value. The archive base must
 /// match creation, so when an owning project is available it resolves
 /// through [`ProjectSettings::worktree_directory_for_repo`]. Without one,
-/// it falls back to the global setting.
+/// it falls back to the global setting. An unset (empty) setting means the
+/// default [`git::repository::DEFAULT_WORKTREE_DIRECTORY`].
 fn worktrees_base_for_repo(
     main_repo_path: &Path,
     path_style: PathStyle,
@@ -101,6 +102,11 @@ fn worktrees_base_for_repo(
             ProjectSettings::worktree_directory_for_repo(&project.read(cx), main_repo_path, cx)
         }
         None => ProjectSettings::get_global(cx).git.worktree_directory.clone(),
+    };
+    let setting = if setting.is_empty() {
+        git::repository::DEFAULT_WORKTREE_DIRECTORY.to_string()
+    } else {
+        setting
     };
     worktrees_directory_for_repo(main_repo_path, &setting, path_style).log_err()
 }
@@ -1149,6 +1155,89 @@ mod tests {
                 main_plan.is_none(),
                 "build_root_plan should return None for the main worktree \
                  even when a linked worktree exists",
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_build_root_plan_with_empty_worktree_directory_falls_back_to_default(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+
+        // An explicitly empty git.worktree_directory is the unset state; the
+        // archive base must fall back to the default "../worktrees" layout.
+        cx.update(|cx| {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |s| {
+                    s.git.get_or_insert(Default::default()).worktree_directory =
+                        Some(String::new());
+                });
+            });
+        });
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            "/project",
+            json!({
+                ".git": {},
+                "src": { "main.rs": "fn main() {}" }
+            }),
+        )
+        .await;
+        fs.set_branch_name(Path::new("/project/.git"), Some("main"));
+        fs.insert_branches(Path::new("/project/.git"), &["main", "feature"]);
+
+        fs.add_linked_worktree_for_repo(
+            Path::new("/project/.git"),
+            true,
+            GitWorktree {
+                path: PathBuf::from("/worktrees/project/feature/project"),
+                ref_name: Some("refs/heads/feature".into()),
+                sha: "abc123".into(),
+                is_main: false,
+                is_bare: false,
+            },
+        )
+        .await;
+        record_zed_created_worktree(&fs, Path::new("/worktrees/project/feature/project"), cx).await;
+
+        let project = Project::test(
+            fs.clone(),
+            [
+                Path::new("/project"),
+                Path::new("/worktrees/project/feature/project"),
+            ],
+            cx,
+        )
+        .await;
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+
+        let multi_workspace =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace
+            .read_with(cx, |mw, _cx| mw.workspace().clone())
+            .unwrap();
+
+        cx.run_until_parked();
+
+        workspace.read_with(cx, |_workspace, cx| {
+            let plan = build_root_plan(
+                Path::new("/worktrees/project/feature/project"),
+                None,
+                std::slice::from_ref(&workspace),
+                cx,
+            );
+            assert!(
+                plan.is_some(),
+                "build_root_plan should return Some for a linked worktree \
+                 when git.worktree_directory is empty"
+            );
+            assert_eq!(
+                plan.unwrap().worktrees_base,
+                PathBuf::from("/worktrees/project")
             );
         });
     }

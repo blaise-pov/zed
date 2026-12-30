@@ -24,7 +24,7 @@ use workspace::{
 };
 use zed_actions::NewWorktreeBranchTarget;
 
-use git::repository::{FetchOptions, Remote};
+use git::repository::{DEFAULT_WORKTREE_DIRECTORY, FetchOptions, Remote};
 
 use util::ResultExt as _;
 use util::paths::PathStyle;
@@ -455,17 +455,23 @@ async fn fetch_remote_for_worktree_base(
 /// Anchors on the repository's [`project::git_store::RepositorySnapshot::linked_worktree_anchor_path`]
 /// so linked worktrees of the same repository share a base. When the owning
 /// project is unavailable, or the anchor is outside every worktree (e.g. a
-/// remote SSH checkout), falls back to the global setting.
+/// remote SSH checkout), falls back to the global setting. An unset setting
+/// (empty string) falls back to [`DEFAULT_WORKTREE_DIRECTORY`].
 pub(crate) fn resolve_worktree_directory_setting(
     project: Option<&Entity<Project>>,
     anchor_path: &Path,
     cx: &gpui::App,
 ) -> String {
-    match project {
+    let setting = match project {
         Some(project) => {
             ProjectSettings::worktree_directory_for_repo(&project.read(cx), anchor_path, cx)
         }
         None => ProjectSettings::get_global(cx).git.worktree_directory.clone(),
+    };
+    if setting.is_empty() {
+        DEFAULT_WORKTREE_DIRECTORY.to_string()
+    } else {
+        setting
     }
 }
 
@@ -1859,7 +1865,8 @@ mod tests {
 
     /// Project-local `git.worktree_directory` is resolved per repository for
     /// worktree creation; the fallback keeps the global value when no project
-    /// is available.
+    /// is available. An unset setting (empty string) falls back to
+    /// [`DEFAULT_WORKTREE_DIRECTORY`].
     #[gpui::test]
     async fn test_resolve_worktree_directory_setting_honors_project_local(
         cx: &mut TestAppContext,
@@ -1867,10 +1874,15 @@ mod tests {
         init_test(cx);
 
         let global_directory = cx.update(|cx| {
-            ProjectSettings::get_global(cx)
+            let global = ProjectSettings::get_global(cx)
                 .git
                 .worktree_directory
-                .clone()
+                .clone();
+            if global.is_empty() {
+                DEFAULT_WORKTREE_DIRECTORY.to_string()
+            } else {
+                global
+            }
         });
         let local_directory = "../local-worktrees";
 

@@ -1247,13 +1247,21 @@ mod git_worktrees {
         let work_dir = Path::new("/code/my-project");
 
         // Valid: sibling
-        assert!(worktrees_directory_for_repo(work_dir, "../worktrees", PathStyle::Unix).is_ok());
-
-        // Valid: subdirectory
-        assert!(
-            worktrees_directory_for_repo(work_dir, ".git/zed-worktrees", PathStyle::Unix).is_ok()
+        assert_eq!(
+            worktrees_directory_for_repo(work_dir, "../worktrees", PathStyle::Unix).unwrap(),
+            PathBuf::from("/code/worktrees/my-project")
         );
-        assert!(worktrees_directory_for_repo(work_dir, "my-worktrees", PathStyle::Unix).is_ok());
+
+        // Valid: subdirectory (inside the anchor, so no name is appended)
+        assert_eq!(
+            worktrees_directory_for_repo(work_dir, ".git/zed-worktrees", PathStyle::Unix)
+                .unwrap(),
+            PathBuf::from("/code/my-project/.git/zed-worktrees")
+        );
+        assert_eq!(
+            worktrees_directory_for_repo(work_dir, "my-worktrees", PathStyle::Unix).unwrap(),
+            PathBuf::from("/code/my-project/my-worktrees")
+        );
 
         // Invalid: just ".." would resolve back to the working directory itself
         let err = worktrees_directory_for_repo(work_dir, "..", PathStyle::Unix).unwrap_err();
@@ -1269,23 +1277,49 @@ mod git_worktrees {
         let err = worktrees_directory_for_repo(work_dir, "", PathStyle::Unix).unwrap_err();
         assert!(err.to_string().contains("must not be empty"));
 
-        // Invalid: absolute path
-        let err =
-            worktrees_directory_for_repo(work_dir, "/tmp/worktrees", PathStyle::Unix).unwrap_err();
-        assert!(err.to_string().contains("relative path"));
+        // Valid: absolute Unix paths are accepted as-is (no anchor join).
+        // The sibling-name rule appends the repo name because the destination
+        // lies outside the anchor.
+        assert_eq!(
+            worktrees_directory_for_repo(work_dir, "/tmp/worktrees", PathStyle::Unix).unwrap(),
+            PathBuf::from("/tmp/worktrees/my-project")
+        );
+        assert_eq!(
+            worktrees_directory_for_repo(work_dir, "/", PathStyle::Unix).unwrap(),
+            PathBuf::from("/my-project")
+        );
+        assert_eq!(
+            worktrees_directory_for_repo(work_dir, "///", PathStyle::Unix).unwrap(),
+            PathBuf::from("/my-project")
+        );
 
-        // Invalid: "/" is absolute on Unix
-        let err = worktrees_directory_for_repo(work_dir, "/", PathStyle::Unix).unwrap_err();
-        assert!(err.to_string().contains("relative path"));
+        // Valid: Windows absolute path is accepted as-is
+        assert_eq!(
+            worktrees_directory_for_repo(Path::new("D:/proj"), "D:/abs", PathStyle::Windows)
+                .unwrap(),
+            PathBuf::from(r"D:\abs\proj")
+        );
+        assert_eq!(
+            worktrees_directory_for_repo(Path::new("D:/proj"), r"D:\abs", PathStyle::Windows)
+                .unwrap(),
+            PathBuf::from(r"D:\abs\proj")
+        );
+        assert_eq!(
+            worktrees_directory_for_repo(
+                Path::new(r"D:\proj"),
+                r"\\srv\share\wt",
+                PathStyle::Windows
+            )
+            .unwrap(),
+            PathBuf::from(r"\\srv\share\wt\proj")
+        );
 
-        // Invalid: "///" is absolute
-        let err = worktrees_directory_for_repo(work_dir, "///", PathStyle::Unix).unwrap_err();
-        assert!(err.to_string().contains("relative path"));
-
-        // Invalid: Windows absolute path
-        let err = worktrees_directory_for_repo(Path::new("D:/proj"), "D:/abs", PathStyle::Windows)
-            .unwrap_err();
-        assert!(err.to_string().contains("must be a relative path"));
+        // Valid: tilde expands against the home directory; the sibling-name
+        // rule still appends the repo name for the escaped destination.
+        assert_eq!(
+            worktrees_directory_for_repo(work_dir, "~/worktrees", PathStyle::Unix).unwrap(),
+            util::paths::home_dir().join("worktrees").join("my-project")
+        );
 
         // Valid: escapes above the project root; the repo name is appended
         assert_eq!(
@@ -1294,58 +1328,65 @@ mod git_worktrees {
             PathBuf::from("/other-project/wt/my-project")
         );
 
-        // Invalid: resolves to the repository's .git directory
-        let err = worktrees_directory_for_repo(work_dir, ".git", PathStyle::Unix).unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("which is the repository's .git directory")
+        // No zone rejections: the repository's .git directory and the
+        // repository root itself are now accepted.
+        assert_eq!(
+            worktrees_directory_for_repo(work_dir, ".git", PathStyle::Unix).unwrap(),
+            PathBuf::from("/code/my-project/.git")
         );
-        assert!(err.to_string().contains("/code/my-project/.git"));
-
-        // Invalid: resolves to the repository root itself
-        let err = worktrees_directory_for_repo(work_dir, ".", PathStyle::Unix).unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("which is the repository root itself")
+        assert_eq!(
+            worktrees_directory_for_repo(work_dir, ".", PathStyle::Unix).unwrap(),
+            PathBuf::from("/code/my-project")
         );
-
-        // Invalid: resolves to the repository root itself
-        let err = worktrees_directory_for_repo(work_dir, "foo/..", PathStyle::Unix).unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("which is the repository root itself")
+        assert_eq!(
+            worktrees_directory_for_repo(work_dir, "foo/..", PathStyle::Unix).unwrap(),
+            PathBuf::from("/code/my-project")
         );
 
-        // Windows path style variants of the rejections above; the anchor
-        // intentionally mixes `/` and `\` separators.
+        // Windows path style variants; the anchor intentionally mixes `/` and
+        // `\` separators.
         let windows_anchor = Path::new(r"C:\Users/user/dev\lsp-tests");
 
-        let err =
-            worktrees_directory_for_repo(windows_anchor, ".git", PathStyle::Windows).unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("which is the repository's .git directory")
+        assert_eq!(
+            worktrees_directory_for_repo(windows_anchor, ".git", PathStyle::Windows).unwrap(),
+            PathBuf::from(r"C:\Users\user\dev\lsp-tests\.git")
+        );
+        assert_eq!(
+            worktrees_directory_for_repo(windows_anchor, ".", PathStyle::Windows).unwrap(),
+            PathBuf::from(r"C:\Users\user\dev\lsp-tests")
+        );
+        assert_eq!(
+            worktrees_directory_for_repo(windows_anchor, "foo/..", PathStyle::Windows).unwrap(),
+            PathBuf::from(r"C:\Users\user\dev\lsp-tests")
         );
 
-        let err =
-            worktrees_directory_for_repo(windows_anchor, ".", PathStyle::Windows).unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("which is the repository root itself")
-        );
-
-        let err =
-            worktrees_directory_for_repo(windows_anchor, "foo/..", PathStyle::Windows).unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("which is the repository root itself")
-        );
-
-        // Valid: escaping the root still works on Windows
-        assert!(
+        // Valid: escaping the root still works on Windows, and the repo name
+        // is appended to the escaped base.
+        assert_eq!(
             worktrees_directory_for_repo(windows_anchor, "../worktrees", PathStyle::Windows)
-                .is_ok()
+                .unwrap(),
+            PathBuf::from(r"C:\Users\user\dev\worktrees\lsp-tests")
         );
+
+        // Windows separator mixing: separators are equivalent in the setting.
+        assert_eq!(
+            worktrees_directory_for_repo(windows_anchor, r"..\worktrees\", PathStyle::Windows)
+                .unwrap(),
+            PathBuf::from(r"C:\Users\user\dev\worktrees\lsp-tests")
+        );
+        assert_eq!(
+            worktrees_directory_for_repo(windows_anchor, "../nested//wt/", PathStyle::Windows)
+                .unwrap(),
+            PathBuf::from(r"C:\Users\user\dev\nested\wt\lsp-tests")
+        );
+
+        // Accepts both ".." forms as invalid on Windows too.
+        let err =
+            worktrees_directory_for_repo(windows_anchor, "..", PathStyle::Windows).unwrap_err();
+        assert!(err.to_string().contains("must not be \"..\""));
+        let err =
+            worktrees_directory_for_repo(windows_anchor, r"..\", PathStyle::Windows).unwrap_err();
+        assert!(err.to_string().contains("must not be \"..\""));
     }
 
     #[test]

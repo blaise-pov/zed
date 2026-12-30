@@ -304,6 +304,7 @@ dependencies = [
  "serde_json",
  "serde_json_lenient",
  "settings",
+ "sha2",
  "shell_command_parser",
  "smallvec",
  "sqlez",

@@ -14,10 +14,7 @@ use futures::FutureExt as _;
 use git::repository::{AskPassDelegate, CommitOptions, CreateWorktreeTarget, RepoPath};
 use gpui::{App, AsyncApp, BackgroundExecutor, Entity, Task, WeakEntity};
 use language_model::LanguageModelToolUseId;
-use project::{
-    Project, git_store::Repository, git_store::worktrees_directory_for_repo,
-    project_settings::ProjectSettings,
-};
+use project::{Project, git_store::Repository, project_settings::ProjectSettings};
 use prompt_store::WorktreeContext;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -25,6 +22,10 @@ use util::ResultExt;
 use util::paths::PathStyle;
 
 use crate::agent_task::{AgentTaskProvider, AgentTaskStatus};
+use crate::task_worktree_placement::{
+    canonicalize_prefix, resolve_task_worktree_base_lexical, resolve_task_worktree_placement,
+    slug_for_path, task_worktree_data_dir, task_worktree_home_dir,
+};
 use crate::{AgentTaskId, AgentTaskSummary};
 
 #[derive(Debug, thiserror::Error)]
@@ -32,9 +33,92 @@ use crate::{AgentTaskId, AgentTaskSummary};
 pub struct NoGitRepositoryError;
 
 /// The resolved repository context needed to create, release, or sweep task
-/// worktrees: the repository entity, its main-checkout anchor, path style, the
-/// worktree directory setting, and the file system.
-pub(crate) type TaskWorktreeContext = (Entity<Repository>, PathBuf, PathStyle, String, Arc<dyn Fs>);
+/// worktrees: the repository entity, its main-checkout anchor, the project's
+/// workspace root (its primary visible worktree), path style, the worktree
+/// directory setting, and the file system.
+pub(crate) type TaskWorktreeContext = (
+    Entity<Repository>,
+    PathBuf,
+    PathBuf,
+    PathStyle,
+    String,
+    Arc<dyn Fs>,
+);
+
+/// The resolved task worktree placement base (without the repository slug)
+/// and the repository slug for `anchor_path`.
+///
+/// Mirrors creation, which canonicalizes the resolved base and the anchor
+/// before slugging. Deferred re-derivation (removal, sweep, status) shares
+/// this helper because it must stay synchronous; without filesystem access
+/// here a symlinked prefix yields a different spelling. Callers prefer the
+/// path recorded at creation, and wrap their filesystem lookups with
+/// [`canonicalize_prefix`] so a non-canonical spelling still reaches the same
+/// worktree.
+fn placement_base_and_repo_slug(
+    workspace_root: &Path,
+    anchor_path: &Path,
+    worktree_setting: &str,
+    path_style: PathStyle,
+) -> Result<(PathBuf, String)> {
+    let base = resolve_task_worktree_base_lexical(
+        workspace_root,
+        anchor_path,
+        worktree_setting,
+        &task_worktree_home_dir(),
+        &task_worktree_data_dir(),
+        path_style,
+    )?;
+    let repo_slug = slug_for_path(anchor_path, path_style);
+    Ok((base, repo_slug))
+}
+
+/// Re-derives a task worktree's per-repository base (`<base>/<repo-slug>`) and
+/// full path, canonicalizing the anchor and resolved base through
+/// `file_system` so a symlinked prefix matches the path recorded at creation.
+pub(crate) async fn canonical_placement(
+    file_system: &Arc<dyn Fs>,
+    workspace_root: &Path,
+    anchor_path: &Path,
+    worktree_setting: &str,
+    path_style: PathStyle,
+    task_id: &AgentTaskId,
+) -> Result<(PathBuf, PathBuf)> {
+    let repo_base = canonical_repo_base(
+        file_system,
+        workspace_root,
+        anchor_path,
+        worktree_setting,
+        path_style,
+    )
+    .await?;
+    let path = repo_base.join(format!("agent-task-{}", task_id));
+    Ok((repo_base, path))
+}
+
+/// Re-derives the canonical per-repository base directory
+/// (`<canonical-base>/<repo-slug>`), matching the path used at creation.
+pub(crate) async fn canonical_repo_base(
+    file_system: &Arc<dyn Fs>,
+    workspace_root: &Path,
+    anchor_path: &Path,
+    worktree_setting: &str,
+    path_style: PathStyle,
+) -> Result<PathBuf> {
+    let canonical_anchor = canonicalize_prefix(file_system, anchor_path).await;
+    let canonical_workspace = canonicalize_prefix(file_system, workspace_root).await;
+    let lexical_base = resolve_task_worktree_base_lexical(
+        &canonical_workspace,
+        &canonical_anchor,
+        worktree_setting,
+        &task_worktree_home_dir(),
+        &task_worktree_data_dir(),
+        path_style,
+    )?;
+    let canonical_base = canonicalize_prefix(file_system, &lexical_base).await;
+    let repo_slug = slug_for_path(&canonical_anchor, path_style);
+    Ok(canonical_base.join(repo_slug))
+}
 
 pub(crate) fn system_git_binary() -> Option<PathBuf> {
     static CACHED_GIT: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
@@ -139,15 +223,27 @@ pub(crate) fn repository_for_worktree_path(
     if let Some(repository) = repository_for_path(project, path, cx) {
         return Some(repository);
     }
+    let workspace_root = project
+        .visible_worktrees(cx)
+        .next()
+        .map(|worktree| worktree.read(cx).abs_path().to_path_buf());
     project.repositories(cx).values().find_map(|repository| {
         let snapshot = repository.read(cx).snapshot();
         let anchor_path = snapshot.linked_worktree_anchor_path();
         let worktree_setting =
             ProjectSettings::worktree_directory_for_repo(project, anchor_path, cx);
-        let base =
-            worktrees_directory_for_repo(anchor_path, &worktree_setting, snapshot.path_style)
+        let ws = workspace_root.as_deref().unwrap_or(anchor_path);
+        // Repository matching runs synchronously inside `App` contexts, so it
+        // has no filesystem access to canonicalize a symlinked anchor or base.
+        // Matching uses the lexical spelling; a recorded creation path under a
+        // symlinked prefix is still found through `repository_for_path` (which
+        // matches the repository's own work directory) or by the caller's
+        // canonicalized lookup.
+        let (base, repo_slug) =
+            placement_base_and_repo_slug(ws, anchor_path, &worktree_setting, snapshot.path_style)
                 .ok()?;
-        identity_path_starts_with(path, &base, snapshot.path_style)
+        let repo_base = base.join(repo_slug);
+        identity_path_starts_with(path, &repo_base, snapshot.path_style)
             .then(|| repository.clone())
     })
 }
@@ -191,7 +287,15 @@ pub(crate) fn task_worktree_context(
 
 /// Derives the managed worktree base for `anchor_path` so removals prune
 /// empty ancestor directories under the project-local or global
-/// `git.worktree_directory`. On derivation failure logs and returns `None`.
+/// `git.worktree_directory` (or the data-dir default). On derivation failure
+/// logs and returns `None`.
+///
+/// Contexts may resolve their base lexically here (rather than canonicalizing
+/// the symlinked prefix) because this synchronous helper runs without
+/// filesystem access; a repository reached through a symlink prefix may derive
+/// a base with a different spelling, which only affects empty-ancestor pruning.
+/// The actual removal path is the recorded creation path (or its canonical
+/// form), so pruning never gates removal.
 fn derive_managed_worktree_base(
     project: &Project,
     anchor_path: &Path,
@@ -199,8 +303,18 @@ fn derive_managed_worktree_base(
 ) -> Option<PathBuf> {
     let worktree_setting = ProjectSettings::worktree_directory_for_repo(project, anchor_path, cx);
     let path_style = project.path_style(cx);
-    match worktrees_directory_for_repo(anchor_path, &worktree_setting, path_style) {
-        Ok(base) => Some(base),
+    let workspace_root = project
+        .visible_worktrees(cx)
+        .next()
+        .map(|worktree| worktree.read(cx).abs_path().to_path_buf())
+        .unwrap_or_else(|| anchor_path.to_path_buf());
+    match placement_base_and_repo_slug(
+        &workspace_root,
+        anchor_path,
+        &worktree_setting,
+        path_style,
+    ) {
+        Ok((base, repo_slug)) => Some(base.join(repo_slug)),
         Err(error) => {
             log::warn!(
                 "failed to derive managed worktree base for {}: {error:#}",
@@ -250,10 +364,16 @@ fn worktree_context_for_repository(
     let path_style = snapshot.path_style;
     let worktree_setting =
         ProjectSettings::worktree_directory_for_repo(project, &anchor_path, cx);
+    let workspace_root = project
+        .visible_worktrees(cx)
+        .next()
+        .map(|worktree| worktree.read(cx).abs_path().to_path_buf())
+        .unwrap_or_else(|| anchor_path.clone());
 
     Ok((
         repository,
         anchor_path,
+        workspace_root,
         path_style,
         worktree_setting,
         file_system,
@@ -365,14 +485,19 @@ pub(crate) fn anchor_repo_to_goal(
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn task_worktree_path(
+    workspace_root: &Path,
     anchor_path: &PathBuf,
     worktree_setting: &str,
     path_style: PathStyle,
     task_id: &AgentTaskId,
 ) -> Result<PathBuf> {
-    let worktrees_base = worktrees_directory_for_repo(anchor_path, worktree_setting, path_style)?;
-    Ok(worktrees_base.join(format!("agent-task-{}", task_id)))
+    let (base, repo_slug) =
+        placement_base_and_repo_slug(workspace_root, anchor_path, worktree_setting, path_style)?;
+    Ok(base
+        .join(repo_slug)
+        .join(format!("agent-task-{}", task_id)))
 }
 
 pub async fn resolve_ref_to_sha(
@@ -417,7 +542,7 @@ pub fn ensure_goal_branch(
 ) -> Task<Result<String>> {
     let goal_id = normalize_goal_id(goal_id);
     cx.spawn(async move |cx| {
-        let (repository, anchor_path, _, _, file_system) = project
+        let (repository, anchor_path, _, _, _, file_system) = project
             .update(cx, |project, cx| {
                 anyhow::Ok(task_worktree_context(project, repo_hint.as_deref(), cx))
             })??;
@@ -558,10 +683,11 @@ pub fn ensure_task_worktree_with_options(
             anyhow::bail!("on_branch 'goal' requires goal_id");
         }
 
-        let (repository, anchor_path, path_style, worktree_setting, file_system) = project
-            .update(cx, |project, cx| {
-                anyhow::Ok(task_worktree_context(project, repo_hint.as_deref(), cx))
-            })??;
+        let (repository, anchor_path, workspace_root, path_style, worktree_setting, file_system) =
+            project
+                .update(cx, |project, cx| {
+                    anyhow::Ok(task_worktree_context(project, repo_hint.as_deref(), cx))
+                })??;
 
         let dot_git = anchor_path.join(".git");
         let git_binary = system_git_binary();
@@ -716,10 +842,18 @@ pub fn ensure_task_worktree_with_options(
             .await?;
         }
 
-        let base_dir =
-            worktrees_directory_for_repo(&anchor_path, &worktree_setting, path_style)?;
-        let worktree_path =
-            task_worktree_path(&anchor_path, &worktree_setting, path_style, &task_id)?;
+        let anchor_home = task_worktree_home_dir();
+        let (base_dir, worktree_path) = resolve_task_worktree_placement(
+            &file_system,
+            &workspace_root,
+            &anchor_path,
+            &worktree_setting,
+            &anchor_home,
+            &task_worktree_data_dir(),
+            path_style,
+            task_id.as_str(),
+        )
+        .await?;
 
         let path_exists = file_system.is_dir(&worktree_path).await;
         let mut slot_guard = None;
@@ -865,8 +999,9 @@ pub fn ensure_task_worktree_with_options(
                  no open worktree may contain the task worktree directory. Open the project at the \
                  repository roots (multi-root project layout) or relocate git.worktree_directory \
                  so task worktrees are created outside every open worktree. \
-                 git.worktree_directory must be a relative path and may be set in user or \
-                 project .zed/settings.json",
+                 git.worktree_directory accepts absolute and relative paths in user or project \
+                 .zed/settings.json; when unset, task worktrees are created under the application \
+                 data directory",
                 worktree_path.display(),
                 containing_root.display()
             );
@@ -3088,12 +3223,23 @@ fn remove_task_worktree_internal(
         }
     }
     cx.spawn(async move |cx| {
-        let (repository, anchor_path, path_style, worktree_setting, file_system) = project
-            .update(cx, |project, cx| {
-                anyhow::Ok(task_worktree_context_for_task(project, &task_id, cx))
-            })??;
-        let worktree_path =
-            task_worktree_path(&anchor_path, &worktree_setting, path_style, &task_id)?;
+        let (repository, anchor_path, workspace_root, path_style, worktree_setting, file_system) =
+            project
+                .update(cx, |project, cx| {
+                    anyhow::Ok(task_worktree_context_for_task(project, &task_id, cx))
+                })??;
+        let (_, rederived_path) = canonical_placement(
+            &file_system,
+            &workspace_root,
+            &anchor_path,
+            &worktree_setting,
+            path_style,
+            &task_id,
+        )
+        .await?;
+        // Prefer the path recorded at creation: it is canonical (creation
+        // canonicalized the anchor and base) and survives a symlinked prefix.
+        let worktree_path = task_worktree_path_for_id(&task_id).unwrap_or(rederived_path);
         let managed_base = project.read_with(cx, |project, cx| {
             derive_managed_worktree_base(project, &anchor_path, cx)
         });
@@ -3128,6 +3274,7 @@ fn remove_task_worktree_internal(
             wait.await.log_err();
         }
 
+        let worktree_path = canonicalize_prefix(&file_system, &worktree_path).await;
         if file_system.is_dir(&worktree_path).await {
             remove_worktree_from_git_and_fs(
                 &repository,
@@ -3203,7 +3350,7 @@ pub fn remove_orphan_worktree(
 ) -> Task<Result<()>> {
     let task_id = task_id.cloned();
     cx.spawn(async move |cx| {
-        let (repository, anchor_path, _path_style, _worktree_setting, file_system) = project
+        let (repository, anchor_path, _workspace_root, _path_style, _worktree_setting, file_system) = project
             .update(cx, |project, cx| {
                 anyhow::Ok(match task_id.as_ref() {
                     Some(task_id) => task_worktree_context_for_task(project, task_id, cx),
@@ -3355,7 +3502,7 @@ pub fn auto_cleanup_task_worktree(
 
     let task_id_clone = task_id.clone();
     cx.spawn(async move |cx| {
-        let (repository, anchor_path, _path_style, _worktree_setting, file_system) = project
+        let (repository, anchor_path, _workspace_root, _path_style, _worktree_setting, file_system) = project
             .update(cx, |project, cx| {
                 anyhow::Ok(task_worktree_context_for_task(project, &task_id_clone, cx))
             })??;
@@ -3444,13 +3591,21 @@ pub fn startup_sweep(
 
 async fn sweep_anchor(
     project: &Entity<Project>,
-    (repository, anchor_path, path_style, worktree_setting, file_system): TaskWorktreeContext,
+    (repository, anchor_path, workspace_root, path_style, worktree_setting, file_system):
+        TaskWorktreeContext,
     tasks: &[AgentTaskSummary],
     cx: &mut AsyncApp,
 ) -> Result<Vec<AgentTaskId>> {
     {
-        let base_dir = worktrees_directory_for_repo(&anchor_path, &worktree_setting, path_style)?;
-        if !file_system.is_dir(&base_dir).await {
+        let canonical_repo_base = canonical_repo_base(
+            &file_system,
+            &workspace_root,
+            &anchor_path,
+            &worktree_setting,
+            path_style,
+        )
+        .await?;
+        if !file_system.is_dir(&canonical_repo_base).await {
             return Ok(Vec::new());
         }
 
@@ -3468,8 +3623,21 @@ async fn sweep_anchor(
                 continue;
             }
 
-            let worktree_path =
-                task_worktree_path(&anchor_path, &worktree_setting, path_style, task_id)?;
+            let worktree_path = match task_worktree_path_for_id(task_id) {
+                Some(path) => path,
+                None => {
+                    let (_, path) = canonical_placement(
+                        &file_system,
+                        &workspace_root,
+                        &anchor_path,
+                        &worktree_setting,
+                        path_style,
+                        task_id,
+                    )
+                    .await?;
+                    path
+                }
+            };
             if file_system.is_dir(&worktree_path).await {
                 let remove_task = project.update(cx, |_, cx| {
                     remove_task_worktree_internal(project.clone(), task_id, false, cx)
@@ -3525,8 +3693,15 @@ async fn sweep_anchor(
             if seen_ids.contains(&task.id) {
                 continue;
             }
-            if let Ok(worktree_path) =
-                task_worktree_path(&anchor_path, &worktree_setting, path_style, &task.id)
+            if let Ok((_, worktree_path)) = canonical_placement(
+                &file_system,
+                &workspace_root,
+                &anchor_path,
+                &worktree_setting,
+                path_style,
+                &task.id,
+            )
+            .await
             {
                 if file_system.is_dir(&worktree_path).await {
                     seen_ids.insert(task.id.clone());
@@ -4340,7 +4515,7 @@ pub fn merge_task_branch_into_goal(
         let goal_lock = get_goal_merge_lock(&goal_id);
         let _guard = goal_lock.lock().await;
 
-        let (repository, anchor_path, _, _, file_system) = project
+        let (repository, anchor_path, _, _, _, file_system) = project
             .update(cx, |project, cx| {
                 anyhow::Ok(task_worktree_context_for_task(project, &task_id, cx))
             })??;
@@ -4950,7 +5125,7 @@ pub fn prepare_goal_graduation(
             .clone()
     });
     cx.spawn(async move |cx| {
-        let (_repository, anchor_path, _, _, file_system) = project
+        let (_repository, anchor_path, _, _, _, file_system) = project
             .update(cx, |project, cx| {
                 anyhow::Ok(goal_worktree_context(project, &goal_id, cx))
             })??;
@@ -4963,6 +5138,8 @@ pub fn prepare_goal_graduation(
         let goal_branch = format!("agent-goal/{}", goal_id);
         assert_safe_graduation_ref(&goal_branch)?;
 
+        // Re-resolve the goal ref at graduation time: the registry tip may be
+        // stale if the branch moved after the last merge.
         if let Ok(Some(sha)) = resolve_ref_to_sha(&git_repo, &goal_branch).await {
             record_goal_tip_sha(&goal_id, sha);
         }
@@ -5152,7 +5329,7 @@ pub fn cleanup_graduated_goal(
         )
     });
     cx.spawn(async move |cx| {
-        let (repository, anchor_path, _, _, file_system) = project
+        let (repository, anchor_path, _, _, _, file_system) = project
             .update(cx, |project, cx| {
                 anyhow::Ok(goal_worktree_context(project, &goal_id, cx))
             })??;
@@ -5396,6 +5573,12 @@ mod tests {
 
     fn init_test(cx: &mut TestAppContext) {
         reset_registry_for_tests();
+        crate::task_worktree_placement::set_data_dir_override_for_tests(Some(
+            crate::task_worktree_placement::default_test_data_dir(),
+        ));
+        crate::task_worktree_placement::set_home_dir_override_for_tests(Some(
+            crate::task_worktree_placement::default_test_home_dir(),
+        ));
         cx.update(|cx| {
             let settings_store = SettingsStore::test(cx);
             cx.set_global(settings_store);
@@ -5615,6 +5798,33 @@ mod tests {
         PathBuf::from(path!("/root/proj"))
     }
 
+    /// Returns the per-repository placement base (`<base>/<repo-slug>`) that
+    /// `ensure_task_worktree` would place tasks for `anchor_path` under.
+    fn task_worktree_placement_base_for_tests(
+        project: &Entity<Project>,
+        cx: &mut TestAppContext,
+        anchor_path: &Path,
+        path_style: PathStyle,
+    ) -> PathBuf {
+        project.read_with(cx, |project, cx| {
+            let workspace_root = project
+                .visible_worktrees(cx)
+                .next()
+                .map(|worktree| worktree.read(cx).abs_path().to_path_buf())
+                .unwrap_or_else(|| anchor_path.to_path_buf());
+            let worktree_setting =
+                ProjectSettings::worktree_directory_for_repo(project, anchor_path, cx);
+            let (base, repo_slug) = placement_base_and_repo_slug(
+                &workspace_root,
+                anchor_path,
+                &worktree_setting,
+                path_style,
+            )
+            .unwrap();
+            base.join(repo_slug)
+        })
+    }
+
     fn project_root_path(project: &Entity<Project>, cx: &mut TestAppContext) -> PathBuf {
         project.read_with(cx, |project, cx| {
             project
@@ -5637,7 +5847,7 @@ mod tests {
         let mut anchors = Vec::new();
         for repo in ["repo_a", "repo_b", "repo_c"] {
             let hint = root.join(repo);
-            let (_, anchor_path, _, _, _) = project
+            let (_, anchor_path, _, _, _, _) = project
                 .read_with(cx, |project, cx| {
                     task_worktree_context(project, Some(&hint), cx)
                 })
@@ -5706,15 +5916,32 @@ mod tests {
             .await
             .expect("worktree in repo_b should be created");
 
-        assert_eq!(
-            path_a.parent().and_then(|parent| parent.file_name()),
-            Some(std::ffi::OsStr::new("repo_a")),
-            "task A worktree {path_a:?} must be grouped under repo_a"
+        let repo_a_base = task_worktree_placement_base_for_tests(
+            &project,
+            cx,
+            &root.join("repo_a"),
+            PathStyle::local(),
+        );
+        let repo_b_base = task_worktree_placement_base_for_tests(
+            &project,
+            cx,
+            &root.join("repo_b"),
+            PathStyle::local(),
         );
         assert_eq!(
-            path_b.parent().and_then(|parent| parent.file_name()),
-            Some(std::ffi::OsStr::new("repo_b")),
-            "task B worktree {path_b:?} must be grouped under repo_b"
+            path_a.parent(),
+            Some(repo_a_base.as_path()),
+            "task A worktree {path_a:?} must be grouped under repo_a's slug {repo_a_base:?}"
+        );
+        assert_eq!(
+            path_b.parent(),
+            Some(repo_b_base.as_path()),
+            "task B worktree {path_b:?} must be grouped under repo_b's slug {repo_b_base:?}"
+        );
+        assert_ne!(
+            repo_a_base.file_name(),
+            repo_b_base.file_name(),
+            "same-named repos in different subtrees? repo_a/repo_b must get distinct slugs"
         );
         assert!(fs.is_dir(&path_a).await);
         assert!(fs.is_dir(&path_b).await);
@@ -5854,7 +6081,7 @@ mod tests {
         cx.run_until_parked();
 
         // The anchor is the main checkout, outside every open repository.
-        let (_, anchor_path, _, _, _) = project
+        let (_, anchor_path, _, _, _, _) = project
             .read_with(cx, |project, cx| task_worktree_context(project, None, cx))
             .expect("context must resolve at a linked worktree");
         assert_eq!(anchor_path, PathBuf::from("/root/my-repo"));
@@ -6068,6 +6295,7 @@ mod tests {
             path!("/root/umbrella"),
             json!({
                 ".git": { "HEAD": "ref: refs/heads/main\n" },
+                ".zed": { "settings.json": r#"{ "git": { "worktree_directory": "../worktrees" } }"# },
                 "nested": { ".git": { "HEAD": "ref: refs/heads/main\n" } },
             }),
         )
@@ -6094,14 +6322,19 @@ mod tests {
         let nested = root.join("nested");
         let task = multi_repo_task("TASK-COLLIDE", AgentTaskStatus::Ready);
 
-        let (_, anchor_path, path_style, worktree_setting, _) = project
+        let (_, anchor_path, workspace_root, path_style, worktree_setting, _) = project
             .read_with(cx, |project, cx| {
                 task_worktree_context(project, Some(&nested), cx)
             })
             .expect("nested repository anchor must resolve");
-        let expected_worktree_path =
-            task_worktree_path(&anchor_path, &worktree_setting, path_style, &task.id)
-                .expect("worktree path must resolve");
+        let expected_worktree_path = task_worktree_path(
+            &workspace_root,
+            &anchor_path,
+            &worktree_setting,
+            path_style,
+            &task.id,
+        )
+        .expect("worktree path must resolve");
         assert!(
             expected_worktree_path.starts_with(&root),
             "nested anchor worktree {expected_worktree_path:?} must land inside the open umbrella {root:?}"
@@ -6140,9 +6373,13 @@ mod tests {
             "error must recommend a fix, got: {message}"
         );
         assert!(
-            message.contains("relative path")
-                && message.contains("user or project .zed/settings.json"),
-            "error must explain the relative path and settings location, got: {message}"
+            message.contains("absolute and relative paths")
+                && message.contains("application data directory"),
+            "error must explain the supported setting forms and default, got: {message}"
+        );
+        assert!(
+            !message.contains("must be a relative path"),
+            "error must not claim only relative paths are supported, got: {message}"
         );
         assert!(
             !fs.is_dir(&expected_worktree_path).await,
@@ -6199,23 +6436,29 @@ mod tests {
                     None,
                     None,
                     None,
-                    Some(umbrella),
+                    Some(umbrella.clone()),
                     cx,
                 )
             })
             .await
             .expect("project-local worktree_directory should move the task worktree outside the umbrella");
 
-        let local_base = PathBuf::from(path!("/root/local-worktrees/umbrella"));
+        let local_base = PathBuf::from(path!("/root/local-worktrees"));
+        let repo_base = local_base.join(slug_for_path(&umbrella, PathStyle::local()));
         assert!(
-            worktree_path.starts_with(&local_base),
-            "task worktree {worktree_path:?} must be under the local base {local_base:?}"
+            worktree_path.starts_with(&repo_base),
+            "task worktree {worktree_path:?} must be under the local base {repo_base:?}"
+        );
+        assert_eq!(
+            worktree_path,
+            repo_base.join(format!("agent-task-{}", task.id))
         );
         assert!(fs.is_dir(&worktree_path).await);
     }
 
-    /// Without a project-local setting, task worktrees keep the default
-    /// `../worktrees/<repo>` layout.
+    /// Without a project-local setting, task worktrees land in the data-dir
+    /// default `<data-dir>/worktrees/<workspace-slug>/<repo-slug>/agent-task-<id>`
+    /// rather than a depth-dependent `../worktrees/<repo>` path.
     #[gpui::test]
     async fn test_task_worktree_default_worktree_directory_regression(cx: &mut TestAppContext) {
         init_test(cx);
@@ -6242,10 +6485,20 @@ mod tests {
             .await
             .expect("default worktree directory should create the task worktree");
 
-        let default_base = PathBuf::from(path!("/root/proj/worktrees/repo_a"));
+        let workspace_root = project_root_path(&project, cx);
+        let path_style = PathStyle::local();
+        let expected_base = task_worktree_data_dir()
+            .join("worktrees")
+            .join(slug_for_path(&workspace_root, path_style))
+            .join(slug_for_path(&multi_repo_umbrella_path().join("repo_a"), path_style));
+        assert_eq!(
+            worktree_path,
+            expected_base.join(format!("agent-task-{}", task.id)),
+            "task worktree must follow the data-dir default layout"
+        );
         assert!(
-            worktree_path.starts_with(&default_base),
-            "task worktree {worktree_path:?} must stay under the default base {default_base:?}"
+            !worktree_path.starts_with(&multi_repo_umbrella_path()),
+            "task worktree {worktree_path:?} must not depend on repository depth"
         );
         assert!(fs.is_dir(&worktree_path).await);
     }
@@ -6299,7 +6552,8 @@ mod tests {
             .await
             .expect("outside-project worktree_directory should create the task worktree");
 
-        let outside_base = PathBuf::from(path!("/outside/proj"));
+        let outside_base = PathBuf::from(path!("/outside"))
+            .join(slug_for_path(&repo_root, PathStyle::local()));
         assert!(
             worktree_path.starts_with(&outside_base),
             "task worktree {worktree_path:?} must be under the outside base {outside_base:?}"
@@ -6439,9 +6693,10 @@ mod tests {
 
         let repo_root = PathBuf::from(path!("/root/repo"));
         let task = multi_repo_task("TASK-INSIDE-COLLIDE", AgentTaskStatus::Ready);
-        let expected_worktree_path =
-            task_worktree_path(&repo_root, "wt-inside", PathStyle::local(), &task.id)
-                .expect("worktree path must resolve");
+        let expected_worktree_path = repo_root
+            .join("wt-inside")
+            .join(slug_for_path(&repo_root, PathStyle::local()))
+            .join(format!("agent-task-{}", task.id));
 
         let error = cx
             .update(|cx| {
@@ -8363,11 +8618,16 @@ mod tests {
         task_id: &AgentTaskId,
     ) -> PathBuf {
         cx.update(|cx| {
-            let (_, anchor_path, path_style, worktree_setting, _) =
+            let (_, anchor_path, workspace_root, path_style, worktree_setting, _) =
                 task_worktree_context(project.read(cx), None, cx).unwrap();
-            worktrees_directory_for_repo(&anchor_path, &worktree_setting, path_style)
-                .unwrap()
-                .join(format!("agent-task-{}", task_id))
+            task_worktree_path(
+                &workspace_root,
+                &anchor_path,
+                &worktree_setting,
+                path_style,
+                task_id,
+            )
+            .unwrap()
         })
     }
 
@@ -12090,7 +12350,7 @@ mod tests {
 
         fs.set_remove_dir_error(&path, "permanent removal failure".to_string());
 
-        let (repository, anchor_path, _, _, _) = project
+        let (repository, anchor_path, _, _, _, _) = project
             .update(cx, |project, cx| task_worktree_context(project, None, cx))
             .unwrap();
 
@@ -12240,7 +12500,7 @@ mod tests {
 
         fs.set_remove_dir_error(&path, "sharing violation: file locked".to_string());
 
-        let (repository, anchor_path, _, _, _) = project
+        let (repository, anchor_path, _, _, _, _) = project
             .update(cx, |project, cx| task_worktree_context(project, None, cx))
             .unwrap();
 

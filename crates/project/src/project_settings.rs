@@ -4,7 +4,6 @@ use context_server::ContextServerCommand;
 use dap::adapters::DebugAdapterName;
 use fs::Fs;
 use futures::StreamExt as _;
-use git::repository::DEFAULT_WORKTREE_DIRECTORY;
 use gpui::{
     App, AsyncApp, BorrowAppContext, Context, Entity, EventEmitter, Subscription, Task, WeakEntity,
 };
@@ -506,15 +505,14 @@ pub struct GitSettings {
     ///
     /// Default: true
     pub show_stage_restore_buttons: bool,
-    /// Directory where git worktrees are created, relative to the repository
-    /// working directory. When the resolved directory is outside the project
-    /// root, the project's directory name is automatically appended so that
-    /// sibling repos don't collide.
+    /// Directory where git worktrees are created.
     ///
-    /// Settable in user or project `.zed/settings.json`. The value must be a
-    /// relative path; absolute values are rejected.
+    /// An empty string means the setting is not set. Task worktrees then
+    /// default to the application data directory. The UI linked-worktree flow
+    /// falls back to "../worktrees" when unset.
     ///
-    /// Default: ../worktrees
+    /// Settable in user or project `.zed/settings.json`. Accepts an absolute
+    /// path, a `~/` path, or a path relative to the repository root.
     pub worktree_directory: String,
 }
 
@@ -755,10 +753,9 @@ impl Settings for ProjectSettings {
             diff_base: git.diff_base.unwrap_or_default(),
             path_style: git.path_style.unwrap().into(),
             show_stage_restore_buttons: git.show_stage_restore_buttons.unwrap_or(true),
-            worktree_directory: git
-                .worktree_directory
-                .clone()
-                .unwrap_or_else(|| DEFAULT_WORKTREE_DIRECTORY.to_string()),
+            // Empty string marks the setting as unset; consumers apply
+            // their own default.
+            worktree_directory: git.worktree_directory.clone().unwrap_or_default(),
         };
         Self {
             context_servers: {
@@ -2106,6 +2103,8 @@ mod tests {
                 .worktree_directory
                 .clone()
         });
+        // An unset setting is marked by an empty string.
+        assert!(global_directory.is_empty());
 
         let fs = FakeFs::new(cx.executor());
         fs.insert_tree(
