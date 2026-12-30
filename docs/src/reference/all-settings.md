@@ -6173,28 +6173,30 @@ See the [debugger page](../debugger.md) for more information about debugging sup
 
 ## Git Worktree Directory
 
-- Description: Directory where git worktrees are created, relative to the repository working directory.
+- Description: Directory where git worktrees are created.
 - Setting: `git.worktree_directory`
-- Default: `"../worktrees"`
+- Default: unset (agent task worktrees default to the application data directory)
 
-You can set this key in user settings or in a project's `.zed/settings.json` file. The value must be a relative path; absolute paths are rejected.
+You can set this key in user settings or in a project's `.zed/settings.json` file. The value may be an absolute path, a path beginning with `~` (expanded to your home directory), or a relative path resolved from the repository working directory.
 
-When the resolved directory falls outside the project root, the project's directory name is automatically appended so that sibling repos don't collide. For example, with the default `"../worktrees"` and a project at `~/code/zed`, worktrees are created under `~/code/worktrees/zed/`.
+Agent task worktrees are placed under `<base>/<repo-slug>/agent-task-<task_id>`. The `<repo-slug>` is the sanitized repository folder name plus a six-character hash of the canonical repository path, so same-named repositories in different subtrees never collide. When the key is unset, the base defaults to `<data-dir>/worktrees/<workspace-slug>`, which lies outside every open worktree. The base is rejected when it is the filesystem root, your home directory, an existing file, or inside a `.git` directory; missing parent directories are created automatically.
 
-When the resolved directory is inside the project root, no extra component is added (it's already project-scoped).
+The only placement restriction for agent task worktrees is the collision guard: the resolved worktree path must never lie inside an open worktree.
+
+For the UI linked-worktree flow the semantics are unchanged: its default remains `../worktrees`, and when the resolved directory falls outside the project root, the project's directory name is automatically appended so that sibling repos don't collide.
+
+Trailing slashes are ignored.
 
 **Examples**:
 
-- `"../worktrees"` — `~/code/worktrees/<project>/` (default)
-- `".git/zed-worktrees"` — `<project>/.git/zed-worktrees/`
-- `"my-worktrees"` — `<project>/my-worktrees/`
-
-Trailing slashes are ignored.
+- `"~/code/worktrees"` — absolute base under your home directory
+- `"my-worktrees"` — <repo>/my-worktrees/
+- unset — <data-dir>/worktrees/<workspace-slug>/ (default)
 
 ```json [settings]
 {
   "git": {
-    "worktree_directory": "../worktrees"
+    "worktree_directory": "~/code/worktrees"
   }
 }
 ```
