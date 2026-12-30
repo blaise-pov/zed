@@ -186,8 +186,10 @@ fn canonical_repository_root(repository: &Entity<Repository>, cx: &App) -> PathB
 
 /// Resolves the repository that owns `path`. A repository matches when `path`
 /// starts with its work directory; the deepest match wins, so nested
-/// repositories resolve to the innermost one. Returns `None` when no
-/// repository contains the path.
+/// repositories resolve to the innermost one. A repository opened through a
+/// linked worktree also matches its main-checkout anchor, so a repo hint naming
+/// the main checkout still resolves when only a linked worktree is open.
+/// Returns `None` when no repository contains the path.
 pub(crate) fn repository_for_path(
     project: &Project,
     path: &Path,
@@ -200,12 +202,21 @@ pub(crate) fn repository_for_path(
             let snapshot = repository.read(cx).snapshot();
             let path_style = snapshot.path_style;
             let work_directory = snapshot.work_directory_abs_path.as_ref();
-            identity_path_starts_with(path, work_directory, path_style).then(|| {
-                (
+            if identity_path_starts_with(path, work_directory, path_style) {
+                return Some((
                     identity_path(work_directory, path_style).components().count(),
                     repository.clone(),
-                )
-            })
+                ));
+            }
+            let anchor = snapshot.linked_worktree_anchor_path();
+            (anchor != work_directory
+                && identity_path_starts_with(path, anchor, path_style))
+                .then(|| {
+                    (
+                        identity_path(anchor, path_style).components().count(),
+                        repository.clone(),
+                    )
+                })
         })
         .max_by_key(|(depth, _)| *depth)
         .map(|(_, repository)| repository)
@@ -6566,14 +6577,9 @@ mod tests {
         );
     }
 
-    /// Reproduces the relative `git.worktree_directory` gap when the project is
-    /// opened at a linked worktree: the anchor is the main checkout, which is
-    /// outside every open worktree, so `ProjectSettings::worktree_directory_for_repo`
-    /// (`crates/project/src/project_settings.rs`) misses the anchor and falls
-    /// back to the global setting. Ignored until the root cause is fixed in
-    /// `crates/project/**`.
+    /// A relative `git.worktree_directory` in the open linked worktree is
+    /// honored when the repository anchor is the main checkout.
     #[gpui::test]
-    #[ignore = "root cause in crates/project/src/project_settings.rs (out of scope); TASK-530"]
     async fn test_relative_worktree_directory_from_linked_worktree_anchor(
         cx: &mut TestAppContext,
     ) {
