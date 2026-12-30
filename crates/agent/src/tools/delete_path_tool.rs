@@ -1,7 +1,8 @@
 use super::tool_permissions::{
     SensitiveSettingsKind, authorize_symlink_access, canonicalize_worktree_roots,
     check_profile_write_scope, detect_symlink_escape, is_path_in_profile_write_scope,
-    resolve_global_skill_descendant_path, resolves_to_global_skills_dir, sensitive_settings_kind,
+    rebase_task_worktree_path, resolve_global_skill_descendant_path, resolve_tool_project_path,
+    resolves_to_global_skills_dir, sensitive_settings_kind,
 };
 use crate::{
     AgentTool, ToolCallEventStream, ToolInput, ToolPermissionDecision,
@@ -87,6 +88,39 @@ impl AgentTool for DeletePathTool {
             let input = input.recv().await.map_err(|e| e.to_string())?;
             let path = input.path;
 
+            let fs = project.read_with(cx, |project, _cx| project.fs().clone());
+            let canonical_roots = canonicalize_worktree_roots(&project, &fs, cx).await;
+            let task_worktree = cx.update(|cx| event_stream.task_worktree(cx));
+
+            if resolves_to_global_skills_dir(Path::new(&path), fs.as_ref()).await {
+                return Err(
+                    "Cannot delete the global agent skills directory itself. Delete a skill directory or file beneath it instead."
+                        .to_string(),
+                );
+            }
+
+            let global_skill_path =
+                resolve_global_skill_descendant_path(Path::new(&path), fs.as_ref()).await;
+
+            // Resolve the path against every worktree (including invisible task
+            // worktrees), rebasing relative paths onto the session task worktree.
+            let resolution_path = if global_skill_path.is_some() {
+                path.clone()
+            } else if let Some(task_worktree) = task_worktree.as_deref() {
+                rebase_task_worktree_path(task_worktree, Path::new(&path))
+                    .to_string_lossy()
+                    .into_owned()
+            } else {
+                path.clone()
+            };
+            let resolved = if global_skill_path.is_some() {
+                None
+            } else {
+                project.read_with(cx, |project, cx| {
+                    resolve_tool_project_path(project, task_worktree.as_deref(), &path, cx).ok()
+                })
+            };
+
             let profile = cx.update(|cx| event_stream.profile_settings(cx));
             let decision = cx.update(|cx| {
                 let location = project
@@ -99,7 +133,7 @@ impl AgentTool for DeletePathTool {
                     });
                 decide_permission_for_path_with_profile(
                     Self::NAME,
-                    &path,
+                    &resolution_path,
                     AgentSettings::get(location, cx),
                     profile.as_ref(),
                 )
@@ -109,14 +143,10 @@ impl AgentTool for DeletePathTool {
                 return Err(reason);
             }
 
-            let fs = project.read_with(cx, |project, _cx| project.fs().clone());
-            let canonical_roots = canonicalize_worktree_roots(&project, &fs, cx).await;
-            let task_worktree = cx.update(|cx| event_stream.task_worktree(cx));
-
             cx.update(|cx| {
                 check_profile_write_scope(
                     Self::NAME,
-                    Path::new(&path),
+                    Path::new(&resolution_path),
                     &project,
                     &canonical_roots,
                     profile.as_ref(),
@@ -125,16 +155,6 @@ impl AgentTool for DeletePathTool {
                 )
             })
             .map_err(|e| e.to_string())?;
-
-            if resolves_to_global_skills_dir(Path::new(&path), fs.as_ref()).await {
-                return Err(
-                    "Cannot delete the global agent skills directory itself. Delete a skill directory or file beneath it instead."
-                        .to_string(),
-                );
-            }
-
-            let global_skill_path =
-                resolve_global_skill_descendant_path(Path::new(&path), fs.as_ref()).await;
 
             let mode = profile
                 .as_ref()
@@ -152,18 +172,19 @@ impl AgentTool for DeletePathTool {
             }
 
             let symlink_escape_target = project.read_with(cx, |project, cx| {
-                detect_symlink_escape(project, &path, &canonical_roots, cx)
+                detect_symlink_escape(project, &resolution_path, &canonical_roots, cx)
                     .map(|(_, target)| target)
             });
 
             let settings_kind =
-                sensitive_settings_kind(Path::new(&path), &canonical_roots, fs.as_ref()).await;
+                sensitive_settings_kind(Path::new(&resolution_path), &canonical_roots, fs.as_ref())
+                    .await;
 
             let in_write_scope = if settings_kind.is_some() {
                 cx.update(|cx| {
                     is_path_in_profile_write_scope(
                         Self::NAME,
-                        Path::new(&path),
+                        Path::new(&resolution_path),
                         &project,
                         &canonical_roots,
                         profile.as_ref(),
@@ -279,18 +300,23 @@ impl AgentTool for DeletePathTool {
                 return Ok(format!("Deleted {path}"));
             }
 
-            let (project_path, worktree_snapshot) = project.read_with(cx, |project, cx| {
-                let project_path = project.find_project_path(&path, cx).ok_or_else(|| {
-                    format!("Couldn't delete {path} because that path isn't in this project.")
-                })?;
-                let worktree = project
-                    .worktree_for_id(project_path.worktree_id, cx)
-                    .ok_or_else(|| {
-                        format!("Couldn't delete {path} because that path isn't in this project.")
-                    })?;
-                let worktree_snapshot = worktree.read(cx).snapshot();
-                Result::<_, String>::Ok((project_path, worktree_snapshot))
-            })?;
+            let (project_path, worktree_snapshot) = {
+                let Some((project_path, _)) = resolved else {
+                    return Err(format!(
+                        "Couldn't delete {path} because that path isn't in this project."
+                    ));
+                };
+                let worktree = project.read_with(cx, |project, cx| {
+                    project.worktree_for_id(project_path.worktree_id, cx)
+                });
+                let Some(worktree) = worktree else {
+                    return Err(format!(
+                        "Couldn't delete {path} because that path isn't in this project."
+                    ));
+                };
+                let worktree_snapshot = worktree.read_with(cx, |worktree, _cx| worktree.snapshot());
+                (project_path, worktree_snapshot)
+            };
 
             let (mut paths_tx, mut paths_rx) = mpsc::channel(256);
             cx.background_spawn({
@@ -978,6 +1004,61 @@ mod tests {
             result.is_ok(),
             "Tool should succeed for dotfile with scope: {:?}",
             result
+        );
+    }
+
+    #[gpui::test]
+    async fn test_delete_path_in_isolated_task_worktree(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/host-main"),
+            json!({ "host_only.rs": "fn main() {}" }),
+        )
+        .await;
+        fs.insert_tree(
+            path!("/task-worktree"),
+            json!({ "src": { "foo.txt": "hello" } }),
+        )
+        .await;
+
+        let project = Project::test(fs.clone(), [path!("/host-main").as_ref()], cx).await;
+        let (task_worktree, _) = project
+            .update(cx, |p, cx| {
+                p.find_or_create_worktree(path!("/task-worktree"), false, cx)
+            })
+            .await
+            .unwrap();
+        let _ = task_worktree
+            .read_with(cx, |w, _| w.as_local().unwrap().scan_complete())
+            .await;
+        cx.executor().run_until_parked();
+
+        let action_log = cx.new(|_| ActionLog::new(project.clone()));
+        let tool = Arc::new(DeletePathTool::new(project, action_log));
+        let (event_stream, _rx) =
+            ToolCallEventStream::test_with_task_worktree(PathBuf::from(path!("/task-worktree")));
+        let result = cx
+            .update(|cx| {
+                tool.run(
+                    ToolInput::resolved(DeletePathToolInput {
+                        path: "src/foo.txt".into(),
+                    }),
+                    event_stream,
+                    cx,
+                )
+            })
+            .await;
+
+        assert!(
+            result.is_ok(),
+            "delete_path should operate inside the task worktree: {result:?}"
+        );
+        assert!(
+            !fs.is_file(path!("/task-worktree/src/foo.txt").as_ref())
+                .await,
+            "file should be deleted in the task worktree"
         );
     }
 }

@@ -639,6 +639,47 @@ pub fn rebase_task_worktree_path(task_worktree: &Path, path: &Path) -> PathBuf {
     task_worktree.join(path)
 }
 
+/// Resolves a user-provided path for a mutating tool, returning the
+/// [`ProjectPath`] and the effective (rebased) path it resolved to.
+///
+/// Mirrors the resolution used by `EditSession::new`: when the session runs in
+/// an isolated task worktree, relative and worktree-prefixed paths are rebased
+/// onto it first. The path is then resolved via `Project::find_project_path`
+/// and, for absolute paths, via `Project::project_path_for_absolute_path`,
+/// which also finds invisible worktrees (such as task worktrees).
+///
+/// The returned `PathBuf` is the effective (rebased) path, useful for
+/// subsequent checks that expect an absolute path.
+pub fn resolve_tool_project_path(
+    project: &Project,
+    task_worktree: Option<&Path>,
+    raw_path: &str,
+    cx: &App,
+) -> Result<(ProjectPath, PathBuf)> {
+    let effective_path = match task_worktree {
+        Some(task_worktree) => rebase_task_worktree_path(task_worktree, Path::new(raw_path)),
+        None => PathBuf::from(raw_path),
+    };
+
+    let project_path = project
+        .find_project_path(&effective_path, cx)
+        .or_else(|| {
+            if effective_path.is_absolute() {
+                project.project_path_for_absolute_path(&effective_path, cx)
+            } else {
+                None
+            }
+        })
+        .ok_or_else(|| {
+            anyhow!(
+                "Path '{}' is not in this project or any of its worktrees",
+                raw_path
+            )
+        })?;
+
+    Ok((project_path, effective_path))
+}
+
 /// Resolves a path for an agent tool, applying strict read confinement when `task_worktree` is `Some`.
 ///
 /// Semantics when `task_worktree` is `Some`:

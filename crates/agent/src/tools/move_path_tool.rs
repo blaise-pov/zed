@@ -1,8 +1,9 @@
 use super::tool_permissions::{
     SensitiveSettingsKind, authorize_symlink_escapes, canonicalize_worktree_roots,
     check_profile_write_scope, collect_symlink_escapes, is_path_in_profile_write_scope,
-    resolve_creatable_global_skill_descendant_path, resolve_global_skill_descendant_path,
-    resolves_to_global_skills_dir, sensitive_settings_kind,
+    rebase_task_worktree_path, resolve_creatable_global_skill_descendant_path,
+    resolve_global_skill_descendant_path, resolve_tool_project_path, resolves_to_global_skills_dir,
+    sensitive_settings_kind,
 };
 use crate::{
     AgentTool, ToolCallEventStream, ToolInput, ToolPermissionDecision,
@@ -108,7 +109,51 @@ impl AgentTool for MovePathTool {
                 .recv()
                 .await
                 .map_err(|e| e.to_string())?;
-            let paths = vec![input.source_path.clone(), input.destination_path.clone()];
+            let fs = project.read_with(cx, |project, _cx| project.fs().clone());
+            let canonical_roots = canonicalize_worktree_roots(&project, &fs, cx).await;
+            let task_worktree = cx.update(|cx| event_stream.task_worktree(cx));
+
+            let global_source_path =
+                resolve_global_skill_descendant_path(Path::new(&input.source_path), fs.as_ref())
+                    .await;
+            let global_destination_path = resolve_creatable_global_skill_descendant_path(
+                Path::new(&input.destination_path),
+                fs.as_ref(),
+            )
+            .await;
+
+            // Resolve both paths against every worktree (including invisible task
+            // worktrees), rebasing relative paths onto the session task worktree.
+            let resolve_effective = |raw: &str, is_global: bool| -> String {
+                if is_global {
+                    raw.to_string()
+                } else if let Some(task_worktree) = task_worktree.as_deref() {
+                    rebase_task_worktree_path(task_worktree, Path::new(raw))
+                        .to_string_lossy()
+                        .into_owned()
+                } else {
+                    raw.to_string()
+                }
+            };
+            let source_effective = resolve_effective(&input.source_path, global_source_path.is_some());
+            let destination_effective =
+                resolve_effective(&input.destination_path, global_destination_path.is_some());
+            let resolved_source = if global_source_path.is_some() {
+                None
+            } else {
+                project.read_with(cx, |project, cx| {
+                    resolve_tool_project_path(project, task_worktree.as_deref(), &input.source_path, cx).ok()
+                })
+            };
+            let resolved_destination = if global_destination_path.is_some() {
+                None
+            } else {
+                project.read_with(cx, |project, cx| {
+                    resolve_tool_project_path(project, task_worktree.as_deref(), &input.destination_path, cx).ok()
+                })
+            };
+
+            let paths = vec![source_effective.clone(), destination_effective.clone()];
             let profile = cx.update(|cx| event_stream.profile_settings(cx));
             let decision = cx.update(|cx| {
                 let location = project
@@ -130,14 +175,10 @@ impl AgentTool for MovePathTool {
                 return Err(reason);
             }
 
-            let fs = project.read_with(cx, |project, _cx| project.fs().clone());
-            let canonical_roots = canonicalize_worktree_roots(&project, &fs, cx).await;
-            let task_worktree = cx.update(|cx| event_stream.task_worktree(cx));
-
             cx.update(|cx| {
                 check_profile_write_scope(
                     Self::NAME,
-                    Path::new(&input.source_path),
+                    Path::new(&source_effective),
                     &project,
                     &canonical_roots,
                     profile.as_ref(),
@@ -146,7 +187,7 @@ impl AgentTool for MovePathTool {
                 )?;
                 check_profile_write_scope(
                     Self::NAME,
-                    Path::new(&input.destination_path),
+                    Path::new(&destination_effective),
                     &project,
                     &canonical_roots,
                     profile.as_ref(),
@@ -169,15 +210,6 @@ impl AgentTool for MovePathTool {
                 );
             }
 
-            let global_source_path =
-                resolve_global_skill_descendant_path(Path::new(&input.source_path), fs.as_ref())
-                    .await;
-            let global_destination_path = resolve_creatable_global_skill_descendant_path(
-                Path::new(&input.destination_path),
-                fs.as_ref(),
-            )
-            .await;
-
             let mode = profile
                 .as_ref()
                 .map_or(AgentPermissionMode::Interactive, |p| {
@@ -199,21 +231,21 @@ impl AgentTool for MovePathTool {
                 project.read_with(cx, |project, cx| {
                     collect_symlink_escapes(
                         project,
-                        &input.source_path,
-                        &input.destination_path,
+                        &source_effective,
+                        &destination_effective,
                         &canonical_roots,
                         cx,
                     )
                 });
 
             let source_sensitive = sensitive_settings_kind(
-                Path::new(&input.source_path),
+                Path::new(&source_effective),
                 &canonical_roots,
                 fs.as_ref(),
             )
             .await;
             let dest_sensitive = sensitive_settings_kind(
-                Path::new(&input.destination_path),
+                Path::new(&destination_effective),
                 &canonical_roots,
                 fs.as_ref(),
             )
@@ -224,7 +256,7 @@ impl AgentTool for MovePathTool {
                 cx.update(|cx| {
                     is_path_in_profile_write_scope(
                         Self::NAME,
-                        Path::new(&input.source_path),
+                        Path::new(&source_effective),
                         &project,
                         &canonical_roots,
                         profile.as_ref(),
@@ -239,7 +271,7 @@ impl AgentTool for MovePathTool {
                 cx.update(|cx| {
                     is_path_in_profile_write_scope(
                         Self::NAME,
-                        Path::new(&input.destination_path),
+                        Path::new(&destination_effective),
                         &project,
                         &canonical_roots,
                         profile.as_ref(),
@@ -335,10 +367,10 @@ impl AgentTool for MovePathTool {
                 let source_path = if let Some(global_source_path) = global_source_path {
                     global_source_path
                 } else {
+                    let (project_path, _) = resolved_source.ok_or_else(|| {
+                        format!("Source path {} was not found in the project.", input.source_path)
+                    })?;
                     project.read_with(cx, |project, cx| {
-                        let project_path = project.find_project_path(&input.source_path, cx).ok_or_else(|| {
-                            format!("Source path {} was not found in the project.", input.source_path)
-                        })?;
                         project.entry_for_path(&project_path, cx).ok_or_else(|| {
                             format!("Source path {} was not found in the project.", input.source_path)
                         })?;
@@ -352,13 +384,13 @@ impl AgentTool for MovePathTool {
                 {
                     global_destination_path
                 } else {
+                    let (project_path, _) = resolved_destination.ok_or_else(|| {
+                        format!(
+                            "Destination path {} was outside the project.",
+                            input.destination_path
+                        )
+                    })?;
                     project.read_with(cx, |project, cx| {
-                        let project_path = project.find_project_path(&input.destination_path, cx).ok_or_else(|| {
-                            format!(
-                                "Destination path {} was outside the project.",
-                                input.destination_path
-                            )
-                        })?;
                         project.absolute_path(&project_path, cx).ok_or_else(|| {
                             format!(
                                 "Destination path {} could not be resolved.",
@@ -391,17 +423,20 @@ impl AgentTool for MovePathTool {
             }
 
             let rename_task = project.update(cx, |project, cx| {
-                match project
-                    .find_project_path(&input.source_path, cx)
-                    .and_then(|project_path| project.entry_for_path(&project_path, cx))
-                {
-                    Some(entity) => match project.find_project_path(&input.destination_path, cx) {
-                        Some(project_path) => Ok(project.rename_entry(entity.id, project_path, cx)),
-                        None => Err(format!(
-                            "Destination path {} was outside the project.",
-                            input.destination_path
-                        )),
-                    },
+                let Some((source_project_path, _)) = resolved_source else {
+                    return Err(format!(
+                        "Source path {} was not found in the project.",
+                        input.source_path
+                    ));
+                };
+                let Some((destination_project_path, _)) = resolved_destination else {
+                    return Err(format!(
+                        "Destination path {} was outside the project.",
+                        input.destination_path
+                    ));
+                };
+                match project.entry_for_path(&source_project_path, cx) {
+                    Some(entity) => Ok(project.rename_entry(entity.id, destination_project_path, cx)),
                     None => Err(format!(
                         "Source path {} was not found in the project.",
                         input.source_path
@@ -1004,6 +1039,64 @@ mod tests {
             result.is_ok(),
             "Tool should succeed after user confirms: {:?}",
             result
+        );
+    }
+
+    #[gpui::test]
+    async fn test_move_path_in_isolated_task_worktree(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/host-main"),
+            json!({ "host_only.rs": "fn main() {}" }),
+        )
+        .await;
+        fs.insert_tree(
+            path!("/task-worktree"),
+            json!({ "src": { "foo.txt": "hello" } }),
+        )
+        .await;
+
+        let project = Project::test(fs.clone(), [path!("/host-main").as_ref()], cx).await;
+        let (task_worktree, _) = project
+            .update(cx, |p, cx| {
+                p.find_or_create_worktree(path!("/task-worktree"), false, cx)
+            })
+            .await
+            .unwrap();
+        let _ = task_worktree
+            .read_with(cx, |w, _| w.as_local().unwrap().scan_complete())
+            .await;
+        cx.executor().run_until_parked();
+
+        let tool = Arc::new(MovePathTool::new(project));
+        let (event_stream, _rx) =
+            ToolCallEventStream::test_with_task_worktree(PathBuf::from(path!("/task-worktree")));
+        let input = MovePathToolInput {
+            source_path: "src/foo.txt".into(),
+            destination_path: "src/renamed.txt".into(),
+        };
+        let result = cx
+            .update(|cx| {
+                tool.run(ToolInput::resolved(input), event_stream, cx)
+            })
+            .await;
+
+        assert!(
+            result.is_ok(),
+            "move_path should operate inside the task worktree: {result:?}"
+        );
+        assert!(
+            !fs.is_file(path!("/task-worktree/src/foo.txt").as_ref())
+                .await,
+            "source should no longer exist in task worktree"
+        );
+        assert_eq!(
+            fs.load(path!("/task-worktree/src/renamed.txt").as_ref())
+                .await
+                .unwrap(),
+            "hello"
         );
     }
 }
