@@ -485,7 +485,7 @@ pub(crate) fn anchor_repo_to_goal(
     }
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 pub(crate) fn task_worktree_path(
     workspace_root: &Path,
     anchor_path: &PathBuf,

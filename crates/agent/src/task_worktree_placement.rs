@@ -191,7 +191,7 @@ pub fn resolve_task_worktree_base_lexical(
 
     let workspace_root = path_style.normalize_lexically(workspace_root);
     let workspace_slug = slug_for_path(&workspace_root, path_style);
-    Ok(path_style.join_path(data_dir.join("worktrees"), workspace_slug)?)
+    path_style.join_path(data_dir.join("worktrees"), workspace_slug)
 }
 
 /// Canonicalizes `path` through `fs`, resolving the longest existing prefix
