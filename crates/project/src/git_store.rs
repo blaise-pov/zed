@@ -3241,6 +3241,26 @@ impl GitStore {
         &self.repositories
     }
 
+    /// Returns an open worktree of the repository whose
+    /// [`RepositorySnapshot::linked_worktree_anchor_path`] matches
+    /// `anchor_path`, if any.
+    ///
+    /// When a project is opened at a linked worktree, the repository's anchor
+    /// (its main checkout) is not one of the project's worktrees. This lets
+    /// callers resolve settings for the repository through the open linked
+    /// worktree instead of missing the anchor entirely.
+    pub fn worktree_id_for_repo_anchor(&self, anchor_path: &Path, cx: &App) -> Option<WorktreeId> {
+        self.repositories.values().find_map(|repo| {
+            let snapshot = repo.read(cx).snapshot();
+            if snapshot.linked_worktree_anchor_path() != anchor_path {
+                return None;
+            }
+            self.worktree_ids
+                .get(&snapshot.id)
+                .and_then(|worktree_ids| worktree_ids.iter().next().copied())
+        })
+    }
+
     /// Returns the main repository working directory for the given worktree.
     /// For normal checkouts this equals the worktree's own path. For linked
     /// worktrees it points back to the main worktree, if one exists. Linked

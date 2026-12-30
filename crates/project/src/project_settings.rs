@@ -614,25 +614,39 @@ impl ProjectSettings {
     /// contains `anchor_path`.
     ///
     /// Uses project-local settings from the containing worktree when one
-    /// exists, falling back to the global setting otherwise. The anchor's
-    /// relative path is used so that nested `.zed/settings.json` directories
-    /// win over the worktree root.
+    /// exists. When `anchor_path` is the anchor of a repository that is open
+    /// through a linked worktree (task worktrees and goal branches anchor at
+    /// the main checkout), the settings are read through that repository's
+    /// open worktree so that a project-local `.zed/settings.json` still wins
+    /// over the global setting. Falls back to the global setting only when no
+    /// open worktree of the project belongs to the anchor's repository. The
+    /// anchor's relative path is used so that nested `.zed/settings.json`
+    /// directories win over the worktree root.
     pub fn worktree_directory_for_repo(project: &Project, anchor_path: &Path, cx: &App) -> String {
         if let Some((worktree, rel_path)) = project.find_worktree(anchor_path, cx) {
             let location = SettingsLocation {
                 worktree_id: worktree.read(cx).id(),
                 path: rel_path.as_ref(),
             };
-            ProjectSettings::get(Some(location), cx)
+            return ProjectSettings::get(Some(location), cx)
                 .git
                 .worktree_directory
-                .clone()
-        } else {
-            ProjectSettings::get_global(cx)
-                .git
-                .worktree_directory
-                .clone()
+                .clone();
         }
+
+        let git_store = project.git_store().read(cx);
+        if let Some(worktree_id) = git_store.worktree_id_for_repo_anchor(anchor_path, cx) {
+            let location = SettingsLocation {
+                worktree_id,
+                path: RelPath::empty(),
+            };
+            return ProjectSettings::get(Some(location), cx)
+                .git
+                .worktree_directory
+                .clone();
+        }
+
+        ProjectSettings::get_global(cx).git.worktree_directory.clone()
     }
 }
 
@@ -2162,6 +2176,87 @@ mod tests {
                 ProjectSettings::worktree_directory_for_repo(
                     &project.read(cx),
                     Path::new("/root"),
+                    cx,
+                ),
+                local_directory
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_worktree_directory_for_repo_linked_worktree_anchor(cx: &mut TestAppContext) {
+        use crate::Project;
+        use serde_json::json;
+        use util::path;
+
+        let store = cx.update(SettingsStore::test);
+        cx.set_global(store);
+
+        let local_directory = "../task-worktrees";
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/root"),
+            json!({
+                "repo": {
+                    ".git": {},
+                    "file.txt": "main content",
+                },
+            }),
+        )
+        .await;
+
+        let dot_git = PathBuf::from(path!("/root/repo/.git"));
+        fs.with_git_state(&dot_git, true, |state| {
+            state
+                .refs
+                .insert("refs/heads/main".into(), "main-sha".into());
+            state.refs.insert("HEAD".into(), "main-sha".into());
+            state.branches.insert("main".into());
+        })
+        .unwrap();
+
+        // The project is opened at a linked worktree; its project-local
+        // `.zed/settings.json` sets a relative worktree_directory. The
+        // repository anchor is the main checkout, which is not an open
+        // worktree of this project.
+        let linked_path = PathBuf::from(path!("/root/worktrees/feature"));
+        fs.insert_tree(
+            &linked_path,
+            json!({
+                ".zed": { "settings.json": format!(r#"{{ "git": {{ "worktree_directory": "{local_directory}" }} }}"#) },
+            }),
+        )
+        .await;
+        fs.add_linked_worktree_for_repo(
+            &dot_git,
+            false,
+            git::repository::Worktree {
+                path: linked_path.clone(),
+                ref_name: Some("refs/heads/feature".into()),
+                sha: "feature-sha".into(),
+                is_main: false,
+                is_bare: false,
+            },
+        )
+        .await;
+
+        let project = Project::test(fs, [linked_path.as_path()], cx).await;
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        cx.run_until_parked();
+
+        let anchor_path = PathBuf::from(path!("/root/repo"));
+
+        cx.update(|cx| {
+            // The anchor is outside every open worktree, but the repository is
+            // reachable through the open linked worktree, so the project-local
+            // setting must win over the global fallback.
+            assert_eq!(
+                ProjectSettings::worktree_directory_for_repo(
+                    &project.read(cx),
+                    &anchor_path,
                     cx,
                 ),
                 local_directory
