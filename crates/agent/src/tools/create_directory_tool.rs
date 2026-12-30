@@ -1,7 +1,8 @@
 use super::tool_permissions::{
     SensitiveSettingsKind, authorize_symlink_access, canonicalize_worktree_roots,
     check_profile_write_scope, detect_symlink_escape, is_path_in_profile_write_scope,
-    resolve_creatable_global_skill_path, sensitive_settings_kind,
+    resolve_creatable_global_skill_path, resolve_tool_project_path, rebase_task_worktree_path,
+    sensitive_settings_kind,
 };
 use agent_client_protocol::schema::v2 as acp;
 use agent_settings::{AgentPermissionMode, AgentSettings};
@@ -115,15 +116,34 @@ impl AgentTool for CreateDirectoryTool {
 
             let fs = project.read_with(cx, |project, _cx| project.fs().clone());
             let profile = cx.update(|cx| event_stream.profile_settings(cx));
+            let task_worktree = cx.update(|cx| event_stream.task_worktree(cx));
 
             // Resolve where this directory lives. The global agent-skills dir is a
             // special case allowed outside the project; anything else outside the
             // project is handled as a narrow sandbox write grant below.
             let global_skill_directory =
                 resolve_creatable_global_skill_path(Path::new(&input.path), fs.as_ref()).await;
-            let in_project = project.read_with(cx, |project, cx| {
-                project.find_project_path(&input.path, cx).is_some()
-            });
+            // Resolve the path against every worktree (including invisible task
+            // worktrees), rebasing relative paths onto the session task worktree.
+            // `resolution_path` is absolute inside the task worktree and used for
+            // the downstream permission, write-scope, and symlink checks.
+            let resolution_path = if global_skill_directory.is_some() {
+                input.path.clone()
+            } else if let Some(task_worktree) = task_worktree.as_deref() {
+                rebase_task_worktree_path(task_worktree, Path::new(&input.path))
+                    .to_string_lossy()
+                    .into_owned()
+            } else {
+                input.path.clone()
+            };
+            let resolved = if global_skill_directory.is_some() {
+                None
+            } else {
+                project.read_with(cx, |project, cx| {
+                    resolve_tool_project_path(project, task_worktree.as_deref(), &input.path, cx).ok()
+                })
+            };
+            let in_project = resolved.is_some();
 
             let mode = profile
                 .as_ref()
@@ -169,7 +189,7 @@ impl AgentTool for CreateDirectoryTool {
                     });
                 decide_permission_for_path_with_profile(
                     Self::NAME,
-                    &input.path,
+                    &resolution_path,
                     AgentSettings::get(location, cx),
                     profile.as_ref(),
                 )
@@ -182,12 +202,11 @@ impl AgentTool for CreateDirectoryTool {
             let destination_path: Arc<str> = input.path.as_str().into();
 
             let canonical_roots = canonicalize_worktree_roots(&project, &fs, cx).await;
-            let task_worktree = cx.update(|cx| event_stream.task_worktree(cx));
 
             cx.update(|cx| {
                 check_profile_write_scope(
                     Self::NAME,
-                    Path::new(&input.path),
+                    Path::new(&resolution_path),
                     &project,
                     &canonical_roots,
                     profile.as_ref(),
@@ -198,19 +217,22 @@ impl AgentTool for CreateDirectoryTool {
             .map_err(|e| e.to_string())?;
 
             let symlink_escape_target = project.read_with(cx, |project, cx| {
-                detect_symlink_escape(project, &input.path, &canonical_roots, cx)
+                detect_symlink_escape(project, &resolution_path, &canonical_roots, cx)
                     .map(|(_, target)| target)
             });
 
-            let sensitive_kind =
-                sensitive_settings_kind(Path::new(&input.path), &canonical_roots, fs.as_ref())
-                    .await;
+            let sensitive_kind = sensitive_settings_kind(
+                Path::new(&resolution_path),
+                &canonical_roots,
+                fs.as_ref(),
+            )
+            .await;
 
             let in_write_scope = if sensitive_kind.is_some() {
                 cx.update(|cx| {
                     is_path_in_profile_write_scope(
                         Self::NAME,
-                        Path::new(&input.path),
+                        Path::new(&resolution_path),
                         &project,
                         &canonical_roots,
                         profile.as_ref(),
@@ -307,12 +329,12 @@ impl AgentTool for CreateDirectoryTool {
                 return Ok(format!("Created directory {destination_path}"));
             }
 
-            let create_entry = project.update(cx, |project, cx| {
-                match project.find_project_path(&input.path, cx) {
-                    Some(project_path) => Ok(project.create_entry(project_path, true, cx)),
-                    None => Err("Path to create was outside the project".to_string()),
-                }
-            })?;
+            let create_entry = {
+                let resolved = resolved.ok_or_else(|| "Path to create was outside the project".to_string())?;
+                project.update(cx, |project, cx| {
+                    project.create_entry(resolved.0, true, cx)
+                })
+            };
 
             futures::select! {
                 result = create_entry.fuse() => {
@@ -451,6 +473,191 @@ mod tests {
             settings.tool_permissions.default = settings::ToolPermissionMode::Allow;
             AgentSettings::override_global(settings, cx);
         });
+    }
+
+    fn install_autonomous_profile(
+        cx: &mut TestAppContext,
+        profile_id: &agent_settings::AgentProfileId,
+        profile_name: &str,
+    ) {
+        let mut tools = collections::HashMap::default();
+        tools.insert(
+            Arc::from(CreateDirectoryTool::NAME),
+            agent_settings::ToolRules {
+                default: Some(settings::ToolPermissionMode::Allow),
+                ..Default::default()
+            },
+        );
+        let profile = agent_settings::AgentProfileSettings {
+            name: profile_name.into(),
+            origin: Default::default(),
+            tools: collections::IndexMap::default(),
+            enable_all_context_servers: false,
+            context_servers: collections::IndexMap::default(),
+            default_model: None,
+            custom_prompt_path: None,
+            system_prompt_template: None,
+            description: None,
+            skills: None,
+            delegation: None,
+            tool_permissions: Some(agent_settings::ToolPermissions {
+                default: settings::ToolPermissionMode::Allow,
+                tools,
+            }),
+            permission_mode: Some(AgentPermissionMode::Autonomous),
+            terminal_wrapper_command: None,
+            task_isolation: agent_settings::TaskIsolation::default(),
+            task_worktree_language_servers: None,
+            task_worktree_repo: None,
+            working_dir: None,
+            private_files_exceptions: Vec::new(),
+        };
+
+        cx.update(|cx| {
+            let mut settings = AgentSettings::get_global(cx).clone();
+            settings.profiles.insert(profile_id.clone(), profile);
+            AgentSettings::override_global(settings, cx);
+        });
+    }
+
+    /// A subagent session runs inside an isolated (invisible) task worktree.
+    /// `create_directory` must resolve both relative and absolute paths there
+    /// for autonomous profiles instead of rejecting them as out-of-project.
+    #[gpui::test]
+    async fn test_create_directory_autonomous_in_isolated_task_worktree(cx: &mut TestAppContext) {
+        init_test(cx);
+        let profile_id = agent_settings::AgentProfileId("autonomous_task".into());
+        install_autonomous_profile(cx, &profile_id, "autonomous_task");
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/host-main"), json!({ "host_only.rs": "fn main() {}" }))
+            .await;
+        fs.insert_tree(path!("/task-worktree"), json!({ "src": {} }))
+            .await;
+
+        let project = Project::test(fs.clone(), [path!("/host-main").as_ref()], cx).await;
+        let (task_worktree, _) = project
+            .update(cx, |p, cx| {
+                p.find_or_create_worktree(path!("/task-worktree"), false, cx)
+            })
+            .await
+            .unwrap();
+        let _ = task_worktree
+            .read_with(cx, |w, _| w.as_local().unwrap().scan_complete())
+            .await;
+        cx.executor().run_until_parked();
+
+        let tool = Arc::new(CreateDirectoryTool::new(project));
+
+        // 1. Relative nested path rebases onto the task worktree.
+        let (event_stream, _rx) = ToolCallEventStream::test_with_profile_and_task_worktree(
+            profile_id.clone(),
+            PathBuf::from(path!("/task-worktree")),
+        );
+        let result = cx
+            .update(|cx| {
+                tool.clone().run(
+                    ToolInput::resolved(CreateDirectoryToolInput {
+                        path: "nested/relative/dir".into(),
+                        reason: None,
+                    }),
+                    event_stream,
+                    cx,
+                )
+            })
+            .await;
+        assert!(
+            result.is_ok(),
+            "relative nested directory creation should succeed in the task worktree: {result:?}"
+        );
+        assert!(
+            fs.is_dir(path!("/task-worktree/nested/relative/dir").as_ref())
+                .await,
+            "relative path should be created inside the task worktree"
+        );
+
+        // 2. Absolute nested path inside the task worktree.
+        let (event_stream, _rx) = ToolCallEventStream::test_with_profile_and_task_worktree(
+            profile_id,
+            PathBuf::from(path!("/task-worktree")),
+        );
+        let result = cx
+            .update(|cx| {
+                tool.clone().run(
+                    ToolInput::resolved(CreateDirectoryToolInput {
+                        path: path!("/task-worktree/abs/nested/dir").to_string(),
+                        reason: None,
+                    }),
+                    event_stream,
+                    cx,
+                )
+            })
+            .await;
+        assert!(
+            result.is_ok(),
+            "absolute nested directory creation should succeed in the task worktree: {result:?}"
+        );
+        assert!(
+            fs.is_dir(path!("/task-worktree/abs/nested/dir").as_ref())
+                .await,
+            "absolute path should be created inside the task worktree"
+        );
+    }
+
+    /// The autonomous deny must still fire for paths outside every worktree
+    /// and outside the global skills directory.
+    #[gpui::test]
+    async fn test_create_directory_autonomous_denies_outside_all_worktrees(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let profile_id = agent_settings::AgentProfileId("autonomous_task".into());
+        install_autonomous_profile(cx, &profile_id, "autonomous_task");
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/host-main"), json!({}))
+            .await;
+        fs.insert_tree(path!("/task-worktree"), json!({}))
+            .await;
+        fs.insert_tree(path!("/outside"), json!({}))
+            .await;
+
+        let project = Project::test(fs.clone(), [path!("/host-main").as_ref()], cx).await;
+        let (task_worktree, _) = project
+            .update(cx, |p, cx| {
+                p.find_or_create_worktree(path!("/task-worktree"), false, cx)
+            })
+            .await
+            .unwrap();
+        let _ = task_worktree
+            .read_with(cx, |w, _| w.as_local().unwrap().scan_complete())
+            .await;
+        cx.executor().run_until_parked();
+
+        let tool = Arc::new(CreateDirectoryTool::new(project));
+        let (event_stream, _rx) = ToolCallEventStream::test_with_profile_and_task_worktree(
+            profile_id,
+            PathBuf::from(path!("/task-worktree")),
+        );
+        let result = cx
+            .update(|cx| {
+                tool.run(
+                    ToolInput::resolved(CreateDirectoryToolInput {
+                        path: path!("/outside/new_dir").to_string(),
+                        reason: None,
+                    }),
+                    event_stream,
+                    cx,
+                )
+            })
+            .await;
+
+        let err = result.expect_err("path outside all worktrees should be denied");
+        assert!(
+            err.contains("PolicyDenied"),
+            "expected PolicyDenied, got: {err}"
+        );
+        assert!(!fs.is_dir(path!("/outside/new_dir").as_ref()).await);
     }
 
     #[gpui::test]

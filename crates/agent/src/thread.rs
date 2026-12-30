@@ -8196,6 +8196,19 @@ impl ToolCallEventStream {
         (stream, receiver)
     }
 
+    /// Creates a test stream that is both isolated to `task_worktree` and
+    /// scoped to `profile_id`, mirroring a subagent tool call.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn test_with_profile_and_task_worktree(
+        profile_id: agent_settings::AgentProfileId,
+        task_worktree: PathBuf,
+    ) -> (Self, ToolCallEventStreamReceiver) {
+        let (mut stream, receiver) = Self::test();
+        stream.profile_id = Some(profile_id);
+        stream.test_task_worktree = Some(task_worktree);
+        (stream, receiver)
+    }
+
     /// Like [`Self::test`], but the returned stream shares the provided
     /// thread-scoped sandbox grants. This mirrors how a real [`Thread`] builds a
     /// distinct event stream per tool call while sharing one set of grants, so
