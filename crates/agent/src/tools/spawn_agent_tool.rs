@@ -2302,8 +2302,8 @@ async fn measure_turn_diff(
 ///
 /// The runtime gates the task graph status on this report, so a subagent that
 /// reports `blocked`, `failed`, or an `ESCALATE` blocker must not be recorded
-/// as completed. Parsing is best-effort: malformed input keeps the previous
-/// behavior (completed) and logs a warning. A `yaml` block nested inside a
+/// as completed. Parsing is best-effort: a malformed block fails the task
+/// instead of being treated as completed. A `yaml` block nested inside a
 /// wider fenced or quoted code block is indistinguishable from the report.
 mod report {
     /// Final report emitted by a subagent: the last YAML block in its output.
@@ -2380,6 +2380,8 @@ mod report {
 
     /// Choose the task status from the parsed report and the measured diff.
     ///
+    /// Only `done`/`done-unverified`, `blocked`, and `failed` are recognized
+    /// statuses. A malformed report or any other status fails the task.
     /// The second element is a human-readable reason for blocked/failed
     /// transitions, so the runtime can log why the task did not complete.
     pub(super) fn decide(
@@ -2387,8 +2389,12 @@ mod report {
         changed_files: Option<u64>,
     ) -> (TargetStatus, Option<String>) {
         const ZERO_CHANGES_REASON: &str = "no changes and no explicit done report";
+        const MALFORMED_REPORT_REASON: &str = "subagent report block is malformed";
         match outcome {
-            ParseOutcome::Malformed => (TargetStatus::Completed, None),
+            ParseOutcome::Malformed => (
+                TargetStatus::Failed,
+                Some(MALFORMED_REPORT_REASON.to_string()),
+            ),
             ParseOutcome::Parsed(report) => {
                 if report.blockers_escalate() {
                     (
@@ -2411,7 +2417,14 @@ mod report {
                         Some("done") | Some("done-unverified") => {
                             (TargetStatus::Completed, None)
                         }
-                        _ => decide_on_changes(changed_files, ZERO_CHANGES_REASON),
+                        other => (
+                            TargetStatus::Failed,
+                            Some(format!(
+                                "subagent report has unrecognized status {:?} ({})",
+                                other.unwrap_or("<missing>"),
+                                report.describe()
+                            )),
+                        ),
                     }
                 }
             }
@@ -2566,6 +2579,19 @@ mod tests {
     }
 
     #[test]
+    fn report_unrecognized_status_fails() {
+        let output = "```yaml\nstatus: ESCALATED\nsummary: Needs owner decision\nblockers: none\ndetail: none\n```";
+        let outcome = report::parse_last_report(output);
+        let (status, reason) = report::decide(&outcome, Some(2));
+        assert_eq!(status, report::TargetStatus::Failed);
+        let reason = reason.expect("unrecognized status must include a reason");
+        assert!(reason.contains("escalated"), "reason was: {reason}");
+        // Unrecognized status fails even when no files changed.
+        let (status, _) = report::decide(&outcome, Some(0));
+        assert_eq!(status, report::TargetStatus::Failed);
+    }
+
+    #[test]
     fn report_escalate_blocker_sets_blocked() {
         let output = "```yaml\nstatus: done\nsummary: Need decision\nblockers: [ESCALATE: choose schema]\ndetail: none\n```";
         let outcome = report::parse_last_report(output);
@@ -2599,7 +2625,7 @@ mod tests {
     }
 
     #[test]
-    fn report_malformed_fails_open() {
+    fn report_malformed_fails() {
         let output = "```yaml\nsummary: only a summary\nblockers: none\n```";
         assert_eq!(
             report::parse_last_report(output),
@@ -2607,8 +2633,11 @@ mod tests {
         );
         let outcome = report::ParseOutcome::Malformed;
         let (status, reason) = report::decide(&outcome, Some(0));
-        assert_eq!(status, report::TargetStatus::Completed);
-        assert_eq!(reason, None);
+        assert_eq!(status, report::TargetStatus::Failed);
+        assert!(reason.is_some_and(|reason| reason.contains("malformed")));
+        // A malformed report fails even when the diff is non-empty.
+        let (status, _) = report::decide(&outcome, Some(3));
+        assert_eq!(status, report::TargetStatus::Failed);
     }
 
     #[test]
@@ -2626,11 +2655,11 @@ mod tests {
             report::parse_last_report(output),
             report::ParseOutcome::Malformed
         );
-        // A malformed final block fails open instead of reusing an earlier report.
+        // A malformed final block fails instead of reusing an earlier report.
         let outcome = report::parse_last_report(output);
         let (status, reason) = report::decide(&outcome, Some(0));
-        assert_eq!(status, report::TargetStatus::Completed);
-        assert_eq!(reason, None);
+        assert_eq!(status, report::TargetStatus::Failed);
+        assert!(reason.is_some_and(|reason| reason.contains("malformed")));
     }
 
     #[test]
