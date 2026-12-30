@@ -680,6 +680,63 @@ impl EditPipeline {
     }
 }
 
+/// Creates the missing parent directories of a write target inside a worktree.
+///
+/// Must only be called after authorization and write-scope checks have passed.
+/// Existing ancestors are inspected through the project's filesystem so that
+/// directories created by earlier writes in the same session are respected.
+async fn create_missing_parent_directories(
+    project: &Entity<Project>,
+    project_path: &ProjectPath,
+    cx: &mut AsyncApp,
+) -> Result<(), String> {
+    let Some(parent_path) = project_path.path.parent() else {
+        return Ok(());
+    };
+    if parent_path.is_empty() {
+        return Ok(());
+    }
+
+    let (fs, worktree) = project.read_with(cx, |project, cx| {
+        (
+            project.fs().clone(),
+            project.worktree_for_id(project_path.worktree_id, cx),
+        )
+    });
+    let worktree = worktree
+        .ok_or_else(|| "Can't create file: parent directory doesn't exist".to_string())?;
+
+    let mut missing_directories = Vec::new();
+    let mut ancestor = Some(parent_path);
+    while let Some(current) = ancestor {
+        let ancestor_abs_path =
+            worktree.read_with(cx, |worktree, _| worktree.absolutize(current));
+        match fs
+            .metadata(&ancestor_abs_path)
+            .await
+            .map_err(|e| format!("Can't create file: {e}"))?
+        {
+            Some(metadata) if metadata.is_dir => break,
+            Some(_) => return Err("Can't create file: parent is not a directory".to_string()),
+            None => missing_directories.push(current),
+        }
+        if current.is_empty() {
+            break;
+        }
+        ancestor = current.parent();
+    }
+
+    for directory in missing_directories.into_iter().rev() {
+        let directory_abs_path =
+            worktree.read_with(cx, |worktree, _| worktree.absolutize(directory));
+        fs.create_dir(&directory_abs_path)
+            .await
+            .map_err(|e| format!("Can't create file: {e}"))?;
+    }
+
+    Ok(())
+}
+
 impl EditSession {
     pub(crate) async fn new(
         path: PathBuf,
@@ -739,6 +796,10 @@ impl EditSession {
         cx.update(|cx| context.authorize(tool_name, &path, Some(&abs_path), event_stream, cx))
             .await
             .map_err(|e| e.to_string())?;
+
+        if mode == EditSessionMode::Write && let Some(project_path) = &project_path {
+            create_missing_parent_directories(&context.project, project_path, cx).await?;
+        }
 
         let buffer = match project_path {
             Some(project_path) => context
@@ -1238,6 +1299,42 @@ async fn resolve_global_skill_path_for_edit_session(
     Ok(Some(abs_path))
 }
 
+/// Validates a not-yet-existing file path inside a worktree and returns it.
+///
+/// The path's parent directories may not exist yet. In that case, walk up to
+/// the nearest existing ancestor entry in the same worktree: it must be a
+/// directory, and the file will be created beneath it once the write is
+/// authorized.
+fn resolve_new_file_path(
+    file_path: &ProjectPath,
+    project: &Project,
+    cx: &App,
+) -> Result<ProjectPath, String> {
+    let worktree = project
+        .worktree_for_id(file_path.worktree_id, cx)
+        .ok_or_else(|| "Can't create file: parent directory doesn't exist".to_string())?;
+    let snapshot = worktree.read(cx);
+
+    let mut ancestor_path = file_path.path.parent();
+    loop {
+        let Some(ancestor) = ancestor_path else {
+            return Err("Can't create file: parent directory doesn't exist".to_string());
+        };
+
+        if let Some(entry) = snapshot.entry_for_path(ancestor) {
+            if !entry.is_dir() {
+                return Err("Can't create file: parent is not a directory".to_string());
+            }
+            return Ok(file_path.clone());
+        }
+
+        if ancestor.is_empty() {
+            return Err("Can't create file: parent directory doesn't exist".to_string());
+        }
+        ancestor_path = ancestor.parent();
+    }
+}
+
 fn resolve_path(
     mode: EditSessionMode,
     path: &PathBuf,
@@ -1270,19 +1367,23 @@ fn resolve_path(
             }
         }
         EditSessionMode::Write => {
-            if let Some(path) = project.find_project_path(&path, cx).or_else(|| {
+            let resolved_path = project.find_project_path(&path, cx).or_else(|| {
                 if path.is_absolute() {
                     project.project_path_for_absolute_path(path, cx)
                 } else {
                     None
                 }
-            }) && let Some(entry) = project.entry_for_path(&path, cx)
-            {
-                if entry.is_file() {
-                    return Ok(path);
-                } else {
-                    return Err("Can't write to file: path is a directory".to_string());
+            });
+
+            if let Some(resolved_path) = resolved_path {
+                if let Some(entry) = project.entry_for_path(&resolved_path, cx) {
+                    if entry.is_file() {
+                        return Ok(resolved_path);
+                    } else {
+                        return Err("Can't write to file: path is a directory".to_string());
+                    }
                 }
+                return resolve_new_file_path(&resolved_path, &project, cx);
             }
 
             let parent_path = path
@@ -1297,15 +1398,6 @@ fn resolve_path(
                 }
             });
 
-            let parent_entry = parent_project_path
-                .as_ref()
-                .and_then(|path| project.entry_for_path(path, cx))
-                .ok_or_else(|| "Can't create file: parent directory doesn't exist")?;
-
-            if !parent_entry.is_dir() {
-                return Err("Can't create file: parent is not a directory".to_string());
-            }
-
             let file_name = path
                 .file_name()
                 .and_then(|file_name| file_name.to_str())
@@ -1317,7 +1409,10 @@ fn resolve_path(
                 ..parent
             });
 
-            new_file_path.ok_or_else(|| "Can't create file".to_string())
+            let new_file_path = new_file_path
+                .ok_or_else(|| "Can't create file: parent directory doesn't exist".to_string())?;
+
+            resolve_new_file_path(&new_file_path, &project, cx)
         }
     }
 }
