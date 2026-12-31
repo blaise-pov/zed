@@ -8,13 +8,15 @@
 | `agent.task_worktree_language_servers`          | `bool`                   | `true`                     | Запускать ли Language Server (Rust Analyzer и др.) в изолированных ворктри субагентов по умолчанию.                                                                                                                    |
 | `agent.commit_on_session_end`                   | `bool`                   | `true`                     | Автоматический git commit в ветку `agent-task/{task_id}` по завершении работы субагента (при ошибке — WIP salvage commit).                                                                                              |
 | `agent.cleanup`                                 | `bool`                   | `true`                     | Автоматическое удаление папки ворктри с диска при завершении таска (блокируется при наличии зависимых задач).                                                                                                           |
-| `agent.register_metadata`                       | `bool`                   | `true`                     | Автоматическая регистрация метаданных субагента (модель, профиль, сессия) в Task Graph Server (TGS). Не влияет на выставление статусов задачи.                                                                        |
+| `agent.register_metadata`                       | `bool`                   | `true`                     | Автоматическая регистрация метаданных субагента (модель, сессия) и выставление статуса в Task Graph Server (TGS).                                                                                                       |
 | `agent.publish_ref_artifact`                    | `bool`                   | `true`                     | Автоматическая публикация ref-артефакта со статусом слияния задачи в TGS.                                                                                                                                               |
 | `agent.delete_task_branches_on_graduation`      | `bool`                   | `true`                     | Удаление всех веток задач `agent-task/{task_id}` из Git при выпуске цели (`cleanup_graduated_goal`).                                                                                                                     |
 | `agent.delete_goal_branches_on_graduation`      | `bool`                   | `true`                     | Удаление ветки цели `agent-goal/{goal_id}` из Git при выпуске цели.                                                                                                                                                     |
 | `agent.goal_graduation_base_branch`             | `string` \| `null`       | `null`                     | Базовая ветка репозитория для выпуска цели (если отличается от дефолтной ветки репозитория).                                                                                                                            |
 
 ---
+
+`git.worktree_directory` (строка в блоке `git` верхнего уровня) задаёт базу каталогов ворктри. Для вложенных репозиториев используйте абсолютную базу вне проекта. Схему размещения, подтверждённый пример и статус нового дефолта см. в [«Изоляции агентов»](./Изоляция%20агентов.md).
 
 ## 2. Параллелизм и глубина вложенности субагентов (`nested_sub_agents`)
 
@@ -54,11 +56,13 @@
 
 ## 4. Безопасность, периметры записи и Песочница ОС
 
+Контракт задачи не расширяет `write_scopes` профиля. Для проверки базы путей, прав `create_directory` и доступности бинарников см. [диагностику в «Изоляции агентов»](./Изоляция%20агентов.md).
+
 | Параметр | Тип | По умолчанию | Описание и влияние на Harness |
 |---|---|---|---|
 | `agent.tool_permissions.default` | `"allow"` \| `"deny"` \| `"confirm"` | `"confirm"` | Глобальная политика по умолчанию для инструментов при отсутствии совпадений по правилам. |
 | `agent.tool_permissions.tools.<tool>.default` | `"allow"` \| `"deny"` \| `"confirm"` \| `null` | `null` | Дефолтная политика для конкретного инструмента (наследует глобальный `default`). |
-| `agent.tool_permissions.tools.<tool>.write_scopes` | `string[]` | `[]` | Glob-шаблоны файлового периметра для модифицирующих инструментов (`edit_file`, `write_file`). |
+| `agent.tool_permissions.tools.<tool>.write_scopes` | `string[]` | `[]` | Glob-шаблоны файлового периметра. Действуют для файловых инструментов (`edit_file`, `write_file` и других модифицирующих) и для `terminal`. У терминала снимают защиту точечных путей; проверка идёт до `always_allow`. |
 | `agent.tool_permissions.tools.<tool>.always_allow` | `(string \| RegexRule)[]` | `[]` | Регулярные выражения аргументов для автоподтверждения вызова инструмента. |
 | `agent.tool_permissions.tools.<tool>.always_deny` | `(string \| RegexRule)[]` | `[]` | Регулярные выражения для безусловной блокировки (наивысший приоритет среди всех слоев настроек). |
 | `agent.tool_permissions.tools.<tool>.always_confirm` | `(string \| RegexRule)[]` | `[]` | Регулярные выражения, требующие обязательного ручного подтверждения пользователем. |
