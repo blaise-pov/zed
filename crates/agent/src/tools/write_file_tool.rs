@@ -21,7 +21,7 @@ const DEFAULT_UI_TEXT: &str = "Writing file";
 ///
 /// To make granular edits to an existing file, prefer the `edit_file` tool instead.
 ///
-/// Before using this tool, verify the directory path is correct (only applicable when creating new files). Use the `list_directory` tool to verify the parent directory exists and is the correct location
+/// Missing parent directories are created automatically when creating a new file.
 ///
 /// The only supported path outside the project is `~/.agents/skills` or a descendant, for global agent skills.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -523,6 +523,15 @@ mod tests {
         );
 
         let result = test_resolve_path(&mode, "root/dir/nonexistent_dir/new.txt", cx);
+        assert_resolved_path_eq(result.await, rel_path("dir/nonexistent_dir/new.txt"));
+
+        let result = test_resolve_path(&mode, "root/dir/subdir/existing.txt/new.txt", cx);
+        assert_eq!(
+            result.await.unwrap_err(),
+            "Can't create file: parent is not a directory"
+        );
+
+        let result = test_resolve_path(&mode, "/outside/new.txt", cx);
         assert_eq!(
             result.await.unwrap_err(),
             "Can't create file: parent directory doesn't exist"
@@ -1545,6 +1554,244 @@ mod tests {
             .await;
 
         assert!(result.is_ok(), "Expected success, got: {:?}", result.err());
+    }
+
+    /// Installs an autonomous `write_file` profile that only allows writes
+    /// under `dir/**` (or the given scopes) and returns its id.
+    fn insert_autonomous_write_profile(
+        cx: &mut TestAppContext,
+        profile_name: &str,
+        scopes: &[&str],
+    ) -> agent_settings::AgentProfileId {
+        let profile_id = agent_settings::AgentProfileId(profile_name.into());
+        let mut tools = collections::HashMap::default();
+        tools.insert(
+            Arc::from("write_file"),
+            agent_settings::ToolRules {
+                default: Some(settings::ToolPermissionMode::Allow),
+                always_allow: vec![],
+                always_deny: vec![],
+                always_confirm: vec![],
+                write_scopes: Some(
+                    agent_settings::WriteScopes::new(
+                        scopes.iter().map(|scope| Arc::from(*scope)).collect(),
+                    )
+                    .unwrap(),
+                ),
+                invalid_patterns: vec![],
+            },
+        );
+        let profile = agent_settings::AgentProfileSettings {
+            name: profile_name.into(),
+            origin: Default::default(),
+            tools: collections::IndexMap::default(),
+            enable_all_context_servers: false,
+            context_servers: collections::IndexMap::default(),
+            default_model: None,
+            custom_prompt_path: None,
+            system_prompt_template: None,
+            description: None,
+            skills: None,
+            delegation: None,
+            tool_permissions: Some(agent_settings::ToolPermissions {
+                default: settings::ToolPermissionMode::Deny,
+                tools,
+            }),
+            permission_mode: Some(agent_settings::AgentPermissionMode::Autonomous),
+            terminal_wrapper_command: None,
+            task_isolation: agent_settings::TaskIsolation::default(),
+            task_worktree_language_servers: None,
+            task_worktree_repo: None,
+            working_dir: None,
+            private_files_exceptions: Vec::new(),
+        };
+        cx.update(|cx| {
+            let mut agent_settings = agent_settings::AgentSettings::get_global(cx).clone();
+            agent_settings.profiles.insert(profile_id.clone(), profile);
+            agent_settings::AgentSettings::override_global(agent_settings, cx);
+        });
+        profile_id
+    }
+
+    #[gpui::test]
+    async fn test_write_file_creates_missing_parent_directories(cx: &mut TestAppContext) {
+        let (write_tool, _project, _action_log, fs, _thread) =
+            setup_test(cx, json!({ "dir": {} })).await;
+
+        cx.update(|cx| {
+            let mut agent_settings = agent_settings::AgentSettings::get_global(cx).clone();
+            agent_settings.tool_permissions.default = settings::ToolPermissionMode::Allow;
+            agent_settings::AgentSettings::override_global(agent_settings, cx);
+        });
+
+        let (event_stream, _rx) = ToolCallEventStream::test();
+        let result = cx
+            .update(|cx| {
+                write_tool.clone().run(
+                    ToolInput::resolved(WriteFileToolInput {
+                        path: "root/new_parent/nested_dir/new_file.txt".into(),
+                        content: "nested content".into(),
+                    }),
+                    event_stream,
+                    cx,
+                )
+            })
+            .await;
+
+        assert!(result.is_ok(), "Expected success, got: {:?}", result.err());
+        assert!(
+            fs.is_dir(path!("/root/new_parent/nested_dir").as_ref()).await,
+            "missing parent directories should be created"
+        );
+        assert_eq!(
+            fs.load(path!("/root/new_parent/nested_dir/new_file.txt").as_ref())
+                .await
+                .unwrap(),
+            "nested content"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_write_file_denied_by_write_scope_creates_no_directories(
+        cx: &mut TestAppContext,
+    ) {
+        let (write_tool, _project, _action_log, fs, _thread) =
+            setup_test(cx, json!({ "dir": {} })).await;
+        let profile_id = insert_autonomous_write_profile(cx, "scoped_writer", &["dir/**"]);
+
+        let (event_stream, _rx) = ToolCallEventStream::test_with_profile(profile_id);
+        let result = cx
+            .update(|cx| {
+                write_tool.clone().run(
+                    ToolInput::resolved(WriteFileToolInput {
+                        path: "root/forbidden_parent/nested_dir/new_file.txt".into(),
+                        content: "should not be written".into(),
+                    }),
+                    event_stream,
+                    cx,
+                )
+            })
+            .await;
+
+        assert!(result.is_err(), "write outside write_scopes should be denied");
+        assert!(
+            !fs.is_dir(path!("/root/forbidden_parent").as_ref()).await,
+            "denied write must not create directories"
+        );
+        assert!(
+            !fs.is_file(path!("/root/forbidden_parent/nested_dir/new_file.txt").as_ref())
+                .await,
+            "denied write must not create the file"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_write_file_outside_worktree_keeps_error_and_creates_no_directories(
+        cx: &mut TestAppContext,
+    ) {
+        let (write_tool, _project, _action_log, fs, _thread) =
+            setup_test(cx, json!({ "dir": {} })).await;
+
+        cx.update(|cx| {
+            let mut agent_settings = agent_settings::AgentSettings::get_global(cx).clone();
+            agent_settings.tool_permissions.default = settings::ToolPermissionMode::Allow;
+            agent_settings::AgentSettings::override_global(agent_settings, cx);
+        });
+
+        let (event_stream, _rx) = ToolCallEventStream::test();
+        let result = cx
+            .update(|cx| {
+                write_tool.clone().run(
+                    ToolInput::resolved(WriteFileToolInput {
+                        path: "/outside/new_parent/new_file.txt".into(),
+                        content: "should not be written".into(),
+                    }),
+                    event_stream,
+                    cx,
+                )
+            })
+            .await;
+
+        let Err(EditSessionOutput::Error { error, .. }) = result else {
+            panic!("expected error, got: {result:?}");
+        };
+        assert_eq!(error, "Can't create file: parent directory doesn't exist");
+        assert!(
+            !fs.is_dir(path!("/outside").as_ref()).await,
+            "out-of-project write must not create directories"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_write_file_creates_nested_file_in_isolated_task_worktree(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let fs = project::FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/root/project"),
+            json!({
+                "src": { "main.rs": "fn main() {}" }
+            }),
+        )
+        .await;
+        fs.insert_tree(
+            path!("/worktrees/agent-task-TASK-1"),
+            json!({
+                "src": { "main.rs": "fn main() {}" }
+            }),
+        )
+        .await;
+        let task_worktree = PathBuf::from(path!("/worktrees/agent-task-TASK-1"));
+
+        let (write_tool, _project, _action_log, fs, thread) = setup_test_with_fs(
+            cx,
+            fs,
+            &[
+                path!("/root/project").as_ref(),
+                path!("/worktrees/agent-task-TASK-1").as_ref(),
+            ],
+        )
+        .await;
+        thread.update(cx, |thread, _| {
+            thread.set_task_worktree(Some(task_worktree.clone()));
+        });
+
+        cx.update(|cx| {
+            let mut agent_settings = agent_settings::AgentSettings::get_global(cx).clone();
+            agent_settings.tool_permissions.default = settings::ToolPermissionMode::Allow;
+            agent_settings::AgentSettings::override_global(agent_settings, cx);
+        });
+
+        let (event_stream, _rx) = ToolCallEventStream::test_with_task_worktree(task_worktree.clone());
+        let result = cx
+            .update(|cx| {
+                write_tool.clone().run(
+                    ToolInput::resolved(WriteFileToolInput {
+                        path: "src/new_module/nested/mod.rs".into(),
+                        content: "pub fn nested() {}".into(),
+                    }),
+                    event_stream,
+                    cx,
+                )
+            })
+            .await;
+
+        assert!(result.is_ok(), "Expected success, got: {:?}", result.err());
+        assert!(
+            fs.is_dir(path!("/worktrees/agent-task-TASK-1/src/new_module/nested").as_ref()).await,
+            "missing parent directories should be created in the task worktree"
+        );
+        assert_eq!(
+            fs.load(path!("/worktrees/agent-task-TASK-1/src/new_module/nested/mod.rs").as_ref())
+                .await
+                .unwrap(),
+            "pub fn nested() {}"
+        );
+        assert!(
+            !fs.is_dir(path!("/root/project/src/new_module").as_ref()).await,
+            "the parent repository must not be modified"
+        );
     }
 
     async fn setup_test_with_fs(

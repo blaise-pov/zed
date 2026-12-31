@@ -186,8 +186,10 @@ fn canonical_repository_root(repository: &Entity<Repository>, cx: &App) -> PathB
 
 /// Resolves the repository that owns `path`. A repository matches when `path`
 /// starts with its work directory; the deepest match wins, so nested
-/// repositories resolve to the innermost one. Returns `None` when no
-/// repository contains the path.
+/// repositories resolve to the innermost one. A repository opened through a
+/// linked worktree also matches its main-checkout anchor, so a repo hint naming
+/// the main checkout still resolves when only a linked worktree is open.
+/// Returns `None` when no repository contains the path.
 pub(crate) fn repository_for_path(
     project: &Project,
     path: &Path,
@@ -200,12 +202,21 @@ pub(crate) fn repository_for_path(
             let snapshot = repository.read(cx).snapshot();
             let path_style = snapshot.path_style;
             let work_directory = snapshot.work_directory_abs_path.as_ref();
-            identity_path_starts_with(path, work_directory, path_style).then(|| {
-                (
+            if identity_path_starts_with(path, work_directory, path_style) {
+                return Some((
                     identity_path(work_directory, path_style).components().count(),
                     repository.clone(),
-                )
-            })
+                ));
+            }
+            let anchor = snapshot.linked_worktree_anchor_path();
+            (anchor != work_directory
+                && identity_path_starts_with(path, anchor, path_style))
+                .then(|| {
+                    (
+                        identity_path(anchor, path_style).components().count(),
+                        repository.clone(),
+                    )
+                })
         })
         .max_by_key(|(depth, _)| *depth)
         .map(|(_, repository)| repository)
@@ -408,30 +419,63 @@ pub(crate) fn goal_worktree_context(
     worktree_context_for_repository(project, repository, cx)
 }
 
-/// Resolves the repository a goal is already anchored to from the task
-/// worktrees recorded for it. Returns `None` before the goal's first task has a
-/// worktree, so the first spawn establishes the anchor.
+/// Resolves the repository a goal is already anchored to from the anchor
+/// pinned for it, falling back to the task worktrees recorded for it. Returns
+/// `None` before the goal's first task has a worktree, so the first spawn
+/// establishes the anchor.
 pub(crate) fn goal_anchor_repository(
     project: &Project,
     goal_id: &str,
     cx: &App,
 ) -> Option<Entity<Repository>> {
-    let goal_branch = format!("agent-goal/{}", goal_id);
+    let normalized_goal_id = normalize_goal_id(goal_id);
+    let pinned: Option<(PathStyle, PathBuf)> = {
+        let reg = REGISTRY.read();
+        reg.goal_repo_anchors.get(&normalized_goal_id).cloned()
+    };
+    if let Some((path_style, root)) = pinned {
+        return find_open_repository_by_root(project, &root, path_style, cx);
+    }
     let recorded_paths: Vec<PathBuf> = {
         let reg = REGISTRY.read();
-        reg.entries
-            .values()
-            .filter(|entry| {
-                entry.goal_branch.as_deref() == Some(&goal_branch)
-                    || entry.goal_branch.as_deref() == Some(goal_id)
-            })
-            .map(|entry| entry.worktree_path.clone())
-            .filter(|path| !path.as_os_str().is_empty())
-            .collect()
+        recorded_goal_worktree_paths(&reg, &normalized_goal_id)
     };
     recorded_paths
         .iter()
         .find_map(|path| repository_for_worktree_path(project, path, cx))
+}
+
+/// Paths of the task worktrees recorded for the goal in the registry.
+fn recorded_goal_worktree_paths(
+    reg: &TaskWorktreeRegistry,
+    normalized_goal_id: &str,
+) -> Vec<PathBuf> {
+    let goal_branch = format!("agent-goal/{}", normalized_goal_id);
+    reg.entries
+        .values()
+        .filter(|entry| {
+            entry.goal_branch.as_deref() == Some(&goal_branch)
+                || entry.goal_branch.as_deref() == Some(normalized_goal_id)
+        })
+        .map(|entry| entry.worktree_path.clone())
+        .filter(|path| !path.as_os_str().is_empty())
+        .collect()
+}
+
+/// Resolves the repository an open project contains for a canonical root.
+fn find_open_repository_by_root(
+    project: &Project,
+    root: &Path,
+    path_style: PathStyle,
+    cx: &App,
+) -> Option<Entity<Repository>> {
+    project
+        .repositories(cx)
+        .values()
+        .find(|repository| {
+            identity_paths_match(&canonical_repository_root(repository, cx), root, path_style)
+        })
+        .cloned()
 }
 
 /// Ensures every task under one goal anchors to the same repository.
@@ -446,23 +490,82 @@ pub(crate) fn anchor_repo_to_goal(
     repo: Option<PathBuf>,
     cx: &App,
 ) -> Result<Option<PathBuf>> {
-    let Some(established) = goal_anchor_repository(project, goal_id, cx) else {
-        return Ok(repo);
-    };
-    let (established_root, path_style) = {
-        let snapshot = established.read(cx).snapshot();
-        (
-            repository_root_path(
-                snapshot.main_worktree_abs_path(),
-                snapshot.work_directory_abs_path.as_ref(),
-                snapshot.path_style,
-            ),
-            snapshot.path_style,
-        )
-    };
+    let normalized_goal_id = normalize_goal_id(goal_id);
 
+    // Pin-or-compare atomically under the registry write lock. The lock spans
+    // the recorded-entry lookup too, so no other spawn can pin a different
+    // anchor between the lookup and the insertion. Parallel goal spawns
+    // therefore share one anchor instead of racing the window between
+    // worktree creation and its registration.
+    let mut reg = REGISTRY.write();
+    if let Some((path_style, established_root)) = reg
+        .goal_repo_anchors
+        .get(&normalized_goal_id)
+        .cloned()
+    {
+        return compare_anchor(
+            &normalized_goal_id,
+            repo,
+            path_style,
+            &established_root,
+            project,
+            cx,
+        );
+    }
+
+    let recorded_paths = recorded_goal_worktree_paths(&reg, &normalized_goal_id);
+    if let Some((path_style, established_root)) = recorded_paths
+        .iter()
+        .find_map(|path| repository_for_worktree_path(project, path, cx))
+        .map(|repository| {
+            let path_style = repository.read(cx).snapshot().path_style;
+            (path_style, canonical_repository_root(&repository, cx))
+        })
+    {
+        // Pin the legacy recorded anchor (first writer wins), then compare.
+        reg.goal_repo_anchors
+            .entry(normalized_goal_id.clone())
+            .or_insert_with(|| (path_style, established_root.clone()));
+        return compare_anchor(
+            &normalized_goal_id,
+            repo,
+            path_style,
+            &established_root,
+            project,
+            cx,
+        );
+    }
+
+    // No anchor yet: this is the first writer. Pin the candidate's canonical
+    // root so later spawns compare against it instead of the registration race.
+    if let Some(candidate) = repo
+        .as_deref()
+        .and_then(|repo| repository_for_path(project, repo, cx))
+    {
+        let path_style = candidate.read(cx).snapshot().path_style;
+        let candidate_root = canonical_repository_root(&candidate, cx);
+        reg.goal_repo_anchors
+            .entry(normalized_goal_id)
+            .or_insert((path_style, candidate_root));
+    }
+    Ok(repo)
+}
+
+fn compare_anchor(
+    normalized_goal_id: &str,
+    repo: Option<PathBuf>,
+    path_style: PathStyle,
+    established_root: &Path,
+    project: &Project,
+    cx: &App,
+) -> Result<Option<PathBuf>> {
     match repo {
         Some(repo) => {
+            // Both roots are canonicalized the same way (`canonical_repository_root`)
+            // before `identity_paths_match`, so a symlink or `..` in the caller's
+            // spelling never produces a false divergence.
+            let established_root =
+                canonical_repository_root_for_path(established_root, path_style);
             let candidate_matches =
                 repository_for_path(project, &repo, cx).is_some_and(|candidate| {
                     identity_paths_match(
@@ -477,12 +580,18 @@ pub(crate) fn anchor_repo_to_goal(
                 anyhow::bail!(
                     "repo '{}' is not the repository already established for goal '{}'; tasks in one goal must share a repository",
                     repo.display(),
-                    goal_id
+                    normalized_goal_id
                 )
             }
         }
-        None => Ok(Some(established_root)),
+        None => Ok(Some(established_root.to_path_buf())),
     }
+}
+
+/// Applies the same canonicalization `canonical_repository_root` uses to a
+/// stored root path so both sides of a comparison use one spelling.
+fn canonical_repository_root_for_path(root: &Path, path_style: PathStyle) -> PathBuf {
+    identity_path(root, path_style)
 }
 
 #[cfg(test)]
@@ -1159,6 +1268,10 @@ struct TaskWorktreeRegistry {
     dependent_tasks: Vec<DependentTask>,
     retention_timeout: Option<Duration>,
     goal_history: HashMap<String, Vec<GoalMergeEntry>>,
+    /// Canonical repository root each goal is anchored to, pinned under the
+    /// registry write lock before any task worktree is created. First writer
+    /// wins; `(path_style, root)` mirrors `canonical_repository_root`.
+    goal_repo_anchors: HashMap<String, (PathStyle, PathBuf)>,
     #[cfg(any(test, feature = "test-support"))]
     goal_files: HashMap<String, HashMap<PathBuf, Vec<u8>>>,
     #[cfg(any(test, feature = "test-support"))]
@@ -5474,6 +5587,7 @@ pub fn cleanup_graduated_goal(
             reg.goal_files.remove(&goal_id);
             reg.goal_tip_shas.remove(&goal_id);
             reg.goal_graduations.remove(&goal_id);
+            reg.goal_repo_anchors.remove(&goal_id);
             for task_id in &tasks_to_cleanup {
                 reg.entries.remove(task_id);
                 reg.task_ref_artifacts.remove(task_id);
@@ -6174,6 +6288,78 @@ mod tests {
         );
     }
 
+    /// Parallel goal spawns with identical repo and goal parameters must both
+    /// succeed. The goal anchor is pinned under the registry write lock before
+    /// any worktree registration, so the second spawn no longer races the
+    /// first spawn's registration window.
+    #[gpui::test]
+    async fn test_parallel_goal_spawns_with_identical_repo_both_succeed(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = insert_multi_repo_project(&fs, cx).await;
+
+        let repo_a = multi_repo_umbrella_path().join("repo_a");
+        let goal_id = "GOAL-PARALLEL";
+        let task_a = multi_repo_task("TASK-PARALLEL-A", AgentTaskStatus::Ready);
+        let task_b = multi_repo_task("TASK-PARALLEL-B", AgentTaskStatus::Ready);
+
+        // Both spawns anchor to repo_a but neither task has a worktree yet.
+        let first = project
+            .read_with(cx, |project, cx| {
+                anchor_repo_to_goal(project, goal_id, Some(repo_a.clone()), cx)
+            })
+            .expect("first spawn should pin repo_a");
+        let second = project
+            .read_with(cx, |project, cx| {
+                anchor_repo_to_goal(project, goal_id, Some(repo_a.clone()), cx)
+            })
+            .expect("second spawn with identical parameters must also succeed");
+        assert_eq!(first.as_deref(), Some(repo_a.as_path()));
+        assert_eq!(second.as_deref(), Some(repo_a.as_path()));
+
+        // Both tasks create worktrees under the same goal in repo_a.
+        let task_a_fut = cx.update(|cx| {
+            ensure_task_worktree_with_policy(
+                project.clone(),
+                &task_a,
+                Some(goal_id.to_string()),
+                None,
+                None,
+                Some(repo_a.clone()),
+                cx,
+            )
+        });
+        let task_b_fut = cx.update(|cx| {
+            ensure_task_worktree_with_policy(
+                project.clone(),
+                &task_b,
+                Some(goal_id.to_string()),
+                None,
+                None,
+                Some(repo_a.clone()),
+                cx,
+            )
+        });
+        let (path_a, path_b) = futures::join!(task_a_fut, task_b_fut);
+        let path_a = path_a.expect("first parallel task worktree must be created");
+        let path_b = path_b.expect("second parallel task worktree must be created");
+        assert_ne!(path_a, path_b);
+
+        // A diverging repo is still rejected after the anchor is pinned.
+        let repo_b = multi_repo_umbrella_path().join("repo_b");
+        let error = project
+            .read_with(cx, |project, cx| {
+                anchor_repo_to_goal(project, goal_id, Some(repo_b), cx)
+            })
+            .expect_err("a diverging repository must be rejected");
+        assert!(
+            error.to_string().contains("must share a repository"),
+            "unexpected error: {error}"
+        );
+    }
+
     /// Repository identity must compare canonical repository roots, not
     /// `Repository` entity ids. A live task worktree owns its own `Repository`
     /// entity but shares the main checkout root with the repository entity the
@@ -6388,6 +6574,184 @@ mod tests {
         assert!(
             task_worktree_path_for_id(&task.id).is_none(),
             "collision must unregister the task worktree"
+        );
+    }
+
+    /// A relative `git.worktree_directory` in the open linked worktree is
+    /// honored when the repository anchor is the main checkout.
+    #[gpui::test]
+    async fn test_relative_worktree_directory_from_linked_worktree_anchor(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/root"),
+            json!({
+                "repo": {
+                    ".git": {},
+                    "file.txt": "main content",
+                },
+            }),
+        )
+        .await;
+
+        let dot_git = PathBuf::from(path!("/root/repo/.git"));
+        fs.with_git_state(&dot_git, true, |state| {
+            state
+                .refs
+                .insert("refs/heads/main".into(), "main-sha".into());
+            state.refs.insert("HEAD".into(), "main-sha".into());
+            state.branches.insert("main".into());
+        })
+        .unwrap();
+
+        // The linked worktree is opened as the project. Its project-local
+        // settings file sets a relative worktree_directory.
+        let linked_path = PathBuf::from(path!("/root/worktrees/feature"));
+        fs.insert_tree(
+            &linked_path,
+            json!({
+                ".zed": { "settings.json": r#"{ "git": { "worktree_directory": "../task-worktrees" } }"# },
+            }),
+        )
+        .await;
+        fs.add_linked_worktree_for_repo(
+            &dot_git,
+            false,
+            git::repository::Worktree {
+                path: linked_path.clone(),
+                ref_name: Some("refs/heads/feature".into()),
+                sha: "feature-sha".into(),
+                is_main: false,
+                is_bare: false,
+            },
+        )
+        .await;
+
+        let project = Project::test(fs.clone(), [linked_path.as_path()], cx).await;
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        cx.run_until_parked();
+
+        let (_, anchor_path, _, path_style, worktree_setting, _) = project
+            .read_with(cx, |project, cx| task_worktree_context(project, None, cx))
+            .expect("context must resolve at a linked worktree");
+        assert_eq!(anchor_path, PathBuf::from(path!("/root/repo")));
+
+        // The relative setting must be read from the open worktree's settings
+        // and resolved against the repository anchor.
+        assert!(
+            !worktree_setting.is_empty(),
+            "relative git.worktree_directory in the open worktree must be honored, \
+             got empty setting (global fallback)"
+        );
+
+        let task = multi_repo_task("TASK-REL-LINKED", AgentTaskStatus::Ready);
+        let result = cx
+            .update(|cx| {
+                ensure_task_worktree_with_policy(
+                    project.clone(),
+                    &task,
+                    None,
+                    None,
+                    None,
+                    Some(anchor_path.clone()),
+                    cx,
+                )
+            })
+            .await;
+        let worktree_path =
+            result.expect("relative worktree_directory should create the task worktree");
+
+        // The final resolved path lands outside the open linked worktree.
+        assert!(
+            !worktree_path.starts_with(&linked_path),
+            "task worktree {worktree_path:?} must not land inside the open linked worktree"
+        );
+
+        let expected_base = PathBuf::from(path!("/root/task-worktrees"))
+            .join(slug_for_path(&anchor_path, path_style));
+        assert!(
+            worktree_path.starts_with(&expected_base),
+            "task worktree {worktree_path:?} must resolve relative to the repository anchor under {expected_base:?}"
+        );
+        assert!(fs.is_dir(&worktree_path).await);
+    }
+
+    /// A relative `git.worktree_directory` that resolves inside the open
+    /// worktree must fail closed through the collision guard, which evaluates
+    /// the final resolved path.
+    #[gpui::test]
+    async fn test_relative_worktree_directory_collision_guard_evaluates_resolved_path(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/root/repo"),
+            json!({
+                ".git": { "HEAD": "ref: refs/heads/main\n" },
+                ".zed": { "settings.json": r#"{ "git": { "worktree_directory": "../repo/task-worktrees" } }"# },
+            }),
+        )
+        .await;
+
+        let dot_git = PathBuf::from(path!("/root/repo/.git"));
+        fs.with_git_state(&dot_git, true, |state| {
+            state.refs.insert("refs/heads/main".into(), "repo-sha".into());
+            state.refs.insert("HEAD".into(), "repo-sha".into());
+            state.branches.insert("main".into());
+        })
+        .unwrap();
+
+        let project = Project::test(fs.clone(), [path!("/root/repo").as_ref()], cx).await;
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        cx.run_until_parked();
+
+        let repo_root = PathBuf::from(path!("/root/repo"));
+        let task = multi_repo_task("TASK-REL-COLLIDE", AgentTaskStatus::Ready);
+        let resolved_worktree = repo_root
+            .join("task-worktrees")
+            .join(slug_for_path(&repo_root, PathStyle::local()))
+            .join(format!("agent-task-{}", task.id));
+
+        let error = cx
+            .update(|cx| {
+                ensure_task_worktree_with_policy(
+                    project.clone(),
+                    &task,
+                    None,
+                    None,
+                    None,
+                    Some(repo_root.clone()),
+                    cx,
+                )
+            })
+            .await
+            .expect_err(
+                "relative worktree_directory resolving inside the open worktree must fail closed",
+            );
+
+        let message = error.to_string();
+        assert!(
+            message.contains("git worktree collision"),
+            "error must describe the collision, got: {message}"
+        );
+        assert!(
+            message.contains(&resolved_worktree.display().to_string()),
+            "collision guard must evaluate the final resolved path, got: {message}"
+        );
+        assert!(
+            task_worktree_path_for_id(&task.id).is_none(),
+            "collision must unregister the task worktree"
+        );
+        assert!(
+            !fs.is_dir(&resolved_worktree).await,
+            "created git worktree must be removed on collision"
         );
     }
 
