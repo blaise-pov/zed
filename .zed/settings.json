@@ -1130,6 +1130,7 @@
                 "crates/open_router/**",
                 "crates/util/**",
                 "crates/zed/**",
+                "crates/reqwest_client/**",
                 "docs/**"
               ]
             },
@@ -1157,6 +1158,7 @@
                 "crates/open_router/**",
                 "crates/util/**",
                 "crates/zed/**",
+                "crates/reqwest_client/**",
                 "docs/**"
               ]
             },
