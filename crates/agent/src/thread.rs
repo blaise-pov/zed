@@ -13612,21 +13612,22 @@ mod tests {
     }
 
     #[test]
-    fn test_park_polls_adaptively() {
+    fn test_chatgpt_usage_limit_parks_and_polls_adaptively() {
         let policy = language_model::RateLimitParkingPolicy {
             initial_wait: Duration::from_secs(10),
             max_wait: Duration::from_secs(30),
             max_total_wait: Some(Duration::from_secs(200)),
         };
         let error = LanguageModelCompletionError::from_provider_response(
-            language_model::ANTHROPIC_PROVIDER_NAME,
+            "ChatGPT".to_string().into(),
             None,
-            Some("rate_limit_error".to_string()),
-            "Rate limit exceeded".to_string(),
+            Some("usage_limit_reached".to_string()),
+            "The usage limit has been reached".to_string(),
             None,
             language_model::ProviderErrorCategory::RateLimit,
         );
-        let strategy = RetryStrategy::ParkedPolling { policy };
+        let strategy = Thread::retry_strategy_for(&error, policy).expect("usage limit should park");
+        assert_eq!(strategy, RetryStrategy::ParkedPolling { policy });
 
         assert_eq!(
             strategy.delay_after(&error, 1),

@@ -608,7 +608,7 @@ mod tests {
     }
 
     #[test]
-    fn http_usage_limit_type_is_payment_required() {
+    fn http_usage_limit_type_is_transient() {
         let error = LanguageModelCompletionError::from(RequestError::HttpResponseError {
             provider: OPEN_AI_PROVIDER_NAME.to_string(),
             status_code: StatusCode::TOO_MANY_REQUESTS,
@@ -623,17 +623,35 @@ mod tests {
             headers: Box::default(),
         });
 
-        assert!(!error.is_transient());
+        assert!(error.is_transient());
         assert!(matches!(
             error,
             LanguageModelCompletionError::ProviderRejection {
                 status: Some(StatusCode::TOO_MANY_REQUESTS),
                 code: Some(code),
                 message,
-                category: ProviderErrorCategory::PaymentRequired,
+                category: ProviderErrorCategory::RateLimit,
                 ..
             } if code == "usage_limit_reached"
                 && message == "The usage limit has been reached"
+        ));
+    }
+
+    #[test]
+    fn http_untyped_usage_limit_is_transient() {
+        let error = LanguageModelCompletionError::from(RequestError::HttpResponseError {
+            provider: OPEN_AI_PROVIDER_NAME.to_string(),
+            status_code: StatusCode::BAD_REQUEST,
+            body: "The usage limit has been reached.".to_string(),
+            headers: Box::default(),
+        });
+
+        assert!(matches!(
+            error,
+            LanguageModelCompletionError::ProviderRejection {
+                category: ProviderErrorCategory::RateLimit,
+                ..
+            }
         ));
     }
 
@@ -1346,7 +1364,16 @@ impl From<RequestError> for language_model_core::LanguageModelCompletionError {
                         category,
                     )
                 } else {
-                    Self::from_http_status(provider.into(), status_code, body, retry_after)
+                    let category =
+                        completion::response_error_category(None, None, Some(status_code), &body);
+                    Self::from_provider_response(
+                        provider.into(),
+                        Some(status_code),
+                        None,
+                        body,
+                        retry_after,
+                        category,
+                    )
                 }
             }
             RequestError::SerializeRequest { provider, error } => Self::SerializeRequest {

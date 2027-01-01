@@ -1402,12 +1402,24 @@ pub(crate) fn response_error_category(
 ) -> ProviderErrorCategory {
     code.and_then(response_error_category_from_discriminator)
         .or_else(|| error_type.and_then(response_error_category_from_discriminator))
-        .unwrap_or_else(|| {
-            match status {
-                Some(status) => ProviderErrorCategory::from_http_status(status, message),
-                None if is_overloaded_message(message) => ProviderErrorCategory::Overloaded,
-                None => ProviderErrorCategory::Other,
+        .unwrap_or_else(|| match status {
+            None | Some(StatusCode::BAD_REQUEST)
+                if matches!(
+                    message
+                        .trim()
+                        .trim_end_matches('.')
+                        .to_ascii_lowercase()
+                        .as_str(),
+                    "the usage limit has been reached"
+                        | "rate limit exceeded"
+                        | "too many requests"
+                ) =>
+            {
+                ProviderErrorCategory::RateLimit
             }
+            Some(status) => ProviderErrorCategory::from_http_status(status, message),
+            None if is_overloaded_message(message) => ProviderErrorCategory::Overloaded,
+            None => ProviderErrorCategory::Other,
         })
 }
 
@@ -1427,13 +1439,14 @@ fn response_error_category_from_discriminator(
         | "insufficient_quota"
         | "organization_spend_limit_exceeded"
         | "project_spend_limit_exceeded"
-        | "organization_usage_limit_exceeded"
-        | "usage_limit_reached" => ProviderErrorCategory::PaymentRequired,
+        | "organization_usage_limit_exceeded" => ProviderErrorCategory::PaymentRequired,
         "permission_error" => ProviderErrorCategory::Permission,
         "cyber_policy" | "invalid_prompt" => ProviderErrorCategory::ContentPolicy,
         "not_found_error" => ProviderErrorCategory::EndpointNotFound,
         "conflict_error" => ProviderErrorCategory::Conflict,
-        "rate_limit_error" | "rate_limit_exceeded" => ProviderErrorCategory::RateLimit,
+        "rate_limit_error" | "rate_limit_exceeded" | "usage_limit_reached" => {
+            ProviderErrorCategory::RateLimit
+        }
         "timeout_error" | "request_timed_out" => ProviderErrorCategory::Timeout,
         "api_error" | "internal_server_error" | "server_error" => {
             ProviderErrorCategory::InternalServer
@@ -3182,7 +3195,7 @@ mod tests {
             LanguageModelCompletionError::ProviderRejection {
                 code: Some(code),
                 message,
-                category: ProviderErrorCategory::PaymentRequired,
+                category: ProviderErrorCategory::RateLimit,
                 ..
             } if code == "usage_limit_reached"
                 && message == "The usage limit has been reached"
@@ -3214,10 +3227,32 @@ mod tests {
             response_error_category(
                 Some("provider_specific_code"),
                 Some("usage_limit_reached"),
-                Some(StatusCode::TOO_MANY_REQUESTS),
+                None,
                 "",
             ),
+            ProviderErrorCategory::RateLimit
+        );
+    }
+
+    #[test]
+    fn untyped_limit_messages_park_without_overriding_permanent_errors() {
+        let message = "The usage limit has been reached.";
+        assert_eq!(
+            response_error_category(None, None, None, message),
+            ProviderErrorCategory::RateLimit
+        );
+        assert_eq!(
+            response_error_category(
+                Some("insufficient_quota"),
+                None,
+                Some(StatusCode::TOO_MANY_REQUESTS),
+                message
+            ),
             ProviderErrorCategory::PaymentRequired
+        );
+        assert_eq!(
+            response_error_category(None, None, Some(StatusCode::FORBIDDEN), message),
+            ProviderErrorCategory::Permission
         );
     }
 

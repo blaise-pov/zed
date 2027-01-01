@@ -155,7 +155,7 @@ fn streaming_transport_preserves_usage_limit_errors() {
         .downcast_ref::<LanguageModelCompletionError>()
         .expect("typed provider rejection");
 
-    assert!(!error.is_transient());
+    assert!(error.is_transient());
     assert!(matches!(
         error,
         LanguageModelCompletionError::ProviderRejection {
@@ -163,7 +163,7 @@ fn streaming_transport_preserves_usage_limit_errors() {
             status: None,
             code: Some(code),
             message,
-            category: ProviderErrorCategory::PaymentRequired,
+            category: ProviderErrorCategory::RateLimit,
             ..
         } if provider == &LanguageModelProviderName::from("Compatible Provider".to_string())
             && code == "usage_limit_reached"
