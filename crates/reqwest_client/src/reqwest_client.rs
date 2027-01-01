@@ -490,6 +490,9 @@ mod tests {
 
     #[test]
     fn test_proxy_routes_requests_and_redirects() {
+        if !in_no_proxy_child("tests::test_proxy_routes_requests_and_redirects") {
+            return;
+        }
         super::runtime().block_on(async {
             use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 
@@ -599,7 +602,12 @@ mod tests {
             .await;
             assert_no_direct_connection(&origin);
             let (response, ()) = completed.expect("CONNECT exchange timed out");
-            assert!(response.is_err(), "proxy rejected the tunnel");
+            let error = response.err().expect("proxy rejected the tunnel");
+            assert_connect_error(&error);
+            assert!(
+                error.chain().any(|cause| cause.to_string() == "unsuccessful tunnel"),
+                "expected the proxy to reject the CONNECT tunnel, got {error:#}"
+            );
         });
     }
 
@@ -622,11 +630,27 @@ mod tests {
                 .unwrap();
             let result = client.send(request).await;
             assert_no_direct_connection(&origin);
+            let error = result.err().expect("request should fail when the proxy is unavailable");
+            assert_connect_error(&error);
             assert!(
-                result.is_err(),
-                "request should fail when the proxy is unavailable"
+                error.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|error| error.kind() == std::io::ErrorKind::ConnectionRefused)
+                }),
+                "expected the proxy connection to be refused, got {error:#}"
             );
         });
+    }
+
+    fn assert_connect_error(error: &anyhow::Error) {
+        let reqwest_error = error
+            .downcast_ref::<reqwest::Error>()
+            .unwrap_or_else(|| panic!("expected a reqwest error, got {error:#}"));
+        assert!(
+            reqwest_error.is_connect() && !reqwest_error.is_timeout(),
+            "expected a connection failure, not a timeout, got {error:#}"
+        );
     }
 
     #[test]
