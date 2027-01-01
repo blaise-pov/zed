@@ -534,8 +534,80 @@ mod tests {
         });
     }
 
+    // Set NO_PROXY before the test process starts, without changing the environment
+    // of sibling tests or racing reqwest's environment lookup.
+    fn in_no_proxy_child(test: &str) -> bool {
+        const CHILD_TEST: &str = "ZED_REQWEST_NO_PROXY_CHILD_TEST";
+        if std::env::var(CHILD_TEST).as_deref() == Ok(test) {
+            return true;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test])
+            .env(CHILD_TEST, test)
+            .env("NO_PROXY", "127.0.0.1")
+            .env("no_proxy", "127.0.0.1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed;"),
+            "child {test} failed: {stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        false
+    }
+
+    #[test]
+    fn test_proxy_routes_https_connect() {
+        if !in_no_proxy_child("tests::test_proxy_routes_https_connect") {
+            return;
+        }
+        super::runtime().block_on(async {
+            use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+            let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+            let authority = origin.local_addr().unwrap();
+            let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let proxy_url = Url::parse(&format!("http://{}", proxy.local_addr().unwrap())).unwrap();
+            let client = ReqwestClient::proxy_and_user_agent(Some(proxy_url), "test").unwrap();
+            let request = HttpRequest::get(format!("https://{authority}/"))
+                .body(AsyncBody::default())
+                .unwrap();
+
+            let reject_tunnel = async {
+                let (stream, _) = proxy.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                assert_eq!(line, format!("CONNECT {authority} HTTP/1.1\r\n"));
+                loop {
+                    line.clear();
+                    assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                stream
+                    .get_mut()
+                    .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+                    .await
+                    .unwrap();
+            };
+            let completed = tokio::time::timeout(Duration::from_secs(3), async {
+                futures::join!(client.send(request), reject_tunnel)
+            })
+            .await;
+            assert_no_direct_connection(&origin);
+            let (response, ()) = completed.expect("CONNECT exchange timed out");
+            assert!(response.is_err(), "proxy rejected the tunnel");
+        });
+    }
+
     #[test]
     fn test_proxy_unavailable_does_not_connect_directly() {
+        if !in_no_proxy_child("tests::test_proxy_unavailable_does_not_connect_directly") {
+            return;
+        }
         super::runtime().block_on(async {
             let origin = TcpListener::bind("127.0.0.1:0").unwrap();
             // Reserve the proxy port without listening, so it cannot be reused.
@@ -544,7 +616,7 @@ mod tests {
             let proxy =
                 Url::parse(&format!("http://{}", proxy_socket.local_addr().unwrap())).unwrap();
             let client = ReqwestClient::proxy_and_user_agent(Some(proxy), "test").unwrap();
-            let request = HttpRequest::get(format!("http://{}/", origin.local_addr().unwrap()))
+            let request = HttpRequest::get(format!("https://{}/", origin.local_addr().unwrap()))
                 .timeout(Duration::from_secs(3))
                 .body(AsyncBody::default())
                 .unwrap();
