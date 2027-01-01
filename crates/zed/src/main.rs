@@ -198,6 +198,52 @@ fn fail_to_open_window(e: anyhow::Error, _cx: &mut App) {
 }
 static STARTUP_TIME: OnceLock<Instant> = OnceLock::new();
 
+fn parse_explicit_proxy(value: Option<&str>) -> Result<Option<url::Url>, &'static str> {
+    const INVALID_PROXY: &str =
+        "Invalid explicit proxy setting: expected an HTTP, HTTPS, or SOCKS proxy URL";
+
+    value
+        .map(|value| {
+            let url = url::Url::parse(value.trim()).map_err(|_| INVALID_PROXY)?;
+            if !url.has_host()
+                || !matches!(
+                    url.scheme(),
+                    "http" | "https" | "socks4" | "socks4a" | "socks5" | "socks5h"
+                )
+            {
+                return Err(INVALID_PROXY);
+            }
+            Ok(url)
+        })
+        .transpose()
+}
+
+#[cfg(test)]
+#[test]
+fn explicit_proxy_rejects_invalid_values_without_echoing_credentials() {
+    assert!(matches!(parse_explicit_proxy(None), Ok(None)));
+    for value in [
+        "",
+        "  ",
+        "proxy.example:8080",
+        "http://user:secret@proxy.example:invalid",
+        "ftp://user:secret@proxy.example",
+        "socks5:///missing-host",
+    ] {
+        let error = parse_explicit_proxy(Some(value)).unwrap_err();
+        assert!(!error.contains("user"));
+        assert!(!error.contains("secret"));
+    }
+
+    let url = parse_explicit_proxy(Some(" https://user:secret@proxy.example:8443 "))
+        .unwrap()
+        .unwrap();
+    assert_eq!(url.host_str(), Some("proxy.example"));
+    assert_eq!(url.port(), Some(8443));
+    assert_eq!(url.username(), "user");
+    assert_eq!(url.password(), Some("secret"));
+}
+
 fn main() {
     STARTUP_TIME.get_or_init(|| Instant::now());
 
@@ -505,12 +551,23 @@ fn main() {
             std::env::consts::OS,
             std::env::consts::ARCH
         );
-        let proxy_url = ProxySettings::get_global(cx).proxy_url();
+        let proxy_url = match parse_explicit_proxy(ProxySettings::get_global(cx).proxy.as_deref()) {
+            Ok(proxy_url) => proxy_url,
+            Err(message) => {
+                log::error!("{message}");
+                process::exit(1);
+            }
+        };
         let http = {
             let _guard = Tokio::handle(cx).enter();
 
-            ReqwestClient::proxy_and_user_agent(proxy_url, &user_agent)
-                .expect("could not start HTTP client")
+            match ReqwestClient::proxy_and_user_agent(proxy_url, &user_agent) {
+                Ok(http) => http,
+                Err(_) => {
+                    log::error!("Could not start HTTP client");
+                    process::exit(1);
+                }
+            }
         };
         cx.set_http_client(Arc::new(http));
 

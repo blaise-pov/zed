@@ -1,4 +1,3 @@
-use std::error::Error;
 use std::sync::{LazyLock, OnceLock};
 use std::{borrow::Cow, mem, pin::Pin, task::Poll, time::Duration};
 
@@ -90,31 +89,19 @@ impl ReqwestClient {
         let mut map = HeaderMap::new();
         map.insert(http::header::USER_AGENT, user_agent.clone());
         let mut client = Self::builder(read_timeout).default_headers(map);
-        let client_has_proxy;
-
-        if let Some(proxy) = proxy.as_ref().and_then(|proxy_url| {
-            reqwest::Proxy::all(proxy_url.clone())
-                .inspect_err(|e| {
-                    log::error!(
-                        "Failed to parse proxy URL '{}': {}",
-                        proxy_url,
-                        e.source().unwrap_or(&e as &_)
-                    )
-                })
-                .ok()
-        }) {
-            // Respect NO_PROXY env var
-            client = client.proxy(proxy.no_proxy(reqwest::NoProxy::from_env()));
-            client_has_proxy = true;
-        } else {
-            client_has_proxy = false;
-        };
+        if let Some(proxy_url) = &proxy {
+            let explicit_proxy = reqwest::Proxy::all(proxy_url.clone())
+                .map_err(|_| anyhow!("Invalid or unsupported explicit HTTP proxy URL"))?;
+            // An explicit proxy is mandatory for every destination; NO_PROXY
+            // must not allow a direct connection, including after a redirect.
+            client = client.proxy(explicit_proxy);
+        }
 
         let client = client
             .use_preconfigured_tls(http_client_tls::tls_config())
             .build()?;
         let mut client: ReqwestClient = client.into();
-        client.proxy = client_has_proxy.then_some(proxy).flatten();
+        client.proxy = proxy;
         client.user_agent = Some(user_agent);
         Ok(client)
     }
@@ -492,13 +479,184 @@ mod tests {
         assert_eq!(client.proxy(), Some(&proxy));
     }
 
+    fn assert_no_direct_connection(origin: &TcpListener) {
+        origin.set_nonblocking(true).unwrap();
+        match origin.accept() {
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+            result => panic!("expected no direct connection to origin, got {result:?}"),
+        }
+    }
+
     #[test]
-    fn test_invalid_proxy_uri() {
-        let proxy = Url::parse("socks://127.0.0.1:20170").unwrap();
-        let client = ReqwestClient::proxy_and_user_agent(Some(proxy), "test").unwrap();
-        assert!(
-            client.proxy.is_none(),
-            "An invalid proxy URL should add no proxy to the client!"
+    fn test_proxy_routes_requests_and_redirects() {
+        if !in_no_proxy_child("tests::test_proxy_routes_requests_and_redirects") {
+            return;
+        }
+        super::runtime().block_on(async {
+            use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+            let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+            let target = format!("http://{}", origin.local_addr().unwrap());
+            let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let proxy_url = Url::parse(&format!("http://{}", proxy.local_addr().unwrap())).unwrap();
+            let client = ReqwestClient::proxy_and_user_agent(Some(proxy_url), "test").unwrap();
+            let request = HttpRequest::get(format!("{target}/start"))
+                .body(AsyncBody::default())
+                .unwrap();
+
+            let serve_proxy = async {
+                for path in ["start", "redirected"] {
+                    let (stream, _) = proxy.accept().await.unwrap();
+                    let mut stream = BufReader::new(stream);
+                    let mut line = String::new();
+                    stream.read_line(&mut line).await.unwrap();
+                    assert_eq!(line, format!("GET {target}/{path} HTTP/1.1\r\n"));
+                    loop {
+                        line.clear();
+                        assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+                        if line == "\r\n" {
+                            break;
+                        }
+                    }
+                    let response = if path == "start" {
+                        format!("HTTP/1.1 302 Found\r\nLocation: {target}/redirected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    } else {
+                        "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".to_owned()
+                    };
+                    stream.get_mut().write_all(response.as_bytes()).await.unwrap();
+                }
+            };
+            let completed = tokio::time::timeout(Duration::from_secs(3), async {
+                futures::join!(client.send(request), serve_proxy)
+            })
+            .await;
+            assert_no_direct_connection(&origin);
+            let (response, ()) = completed.expect("proxy exchange timed out");
+            assert_eq!(response.unwrap().status(), http_client::http::StatusCode::NO_CONTENT);
+        });
+    }
+
+    // Set NO_PROXY before the test process starts, without changing the environment
+    // of sibling tests or racing reqwest's environment lookup.
+    fn in_no_proxy_child(test: &str) -> bool {
+        const CHILD_TEST: &str = "ZED_REQWEST_NO_PROXY_CHILD_TEST";
+        if std::env::var(CHILD_TEST).as_deref() == Ok(test) {
+            return true;
+        }
+        let output = smol::block_on(
+            smol::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test])
+                .env(CHILD_TEST, test)
+                .env("NO_PROXY", "127.0.0.1")
+                .env("no_proxy", "127.0.0.1")
+                .output(),
         )
+        .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed;"),
+            "child {test} failed: {stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        false
+    }
+
+    #[test]
+    fn test_proxy_routes_https_connect() {
+        if !in_no_proxy_child("tests::test_proxy_routes_https_connect") {
+            return;
+        }
+        super::runtime().block_on(async {
+            use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+            let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+            let authority = origin.local_addr().unwrap();
+            let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let proxy_url = Url::parse(&format!("http://{}", proxy.local_addr().unwrap())).unwrap();
+            let client = ReqwestClient::proxy_and_user_agent(Some(proxy_url), "test").unwrap();
+            let request = HttpRequest::get(format!("https://{authority}/"))
+                .body(AsyncBody::default())
+                .unwrap();
+
+            let reject_tunnel = async {
+                let (stream, _) = proxy.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                assert_eq!(line, format!("CONNECT {authority} HTTP/1.1\r\n"));
+                loop {
+                    line.clear();
+                    assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                stream
+                    .get_mut()
+                    .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+                    .await
+                    .unwrap();
+            };
+            let completed = tokio::time::timeout(Duration::from_secs(3), async {
+                futures::join!(client.send(request), reject_tunnel)
+            })
+            .await;
+            assert_no_direct_connection(&origin);
+            let (response, ()) = completed.expect("CONNECT exchange timed out");
+            let error = response.err().expect("proxy rejected the tunnel");
+            assert_connect_error(&error);
+            assert!(
+                error.chain().any(|cause| cause.to_string() == "unsuccessful tunnel"),
+                "expected the proxy to reject the CONNECT tunnel, got {error:#}"
+            );
+        });
+    }
+
+    #[test]
+    fn test_proxy_unavailable_does_not_connect_directly() {
+        if !in_no_proxy_child("tests::test_proxy_unavailable_does_not_connect_directly") {
+            return;
+        }
+        super::runtime().block_on(async {
+            let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+            // Reserve the proxy port without listening, so it cannot be reused.
+            let proxy_socket = tokio::net::TcpSocket::new_v4().unwrap();
+            proxy_socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            let proxy =
+                Url::parse(&format!("http://{}", proxy_socket.local_addr().unwrap())).unwrap();
+            let client = ReqwestClient::proxy_and_user_agent(Some(proxy), "test").unwrap();
+            let request = HttpRequest::get(format!("https://{}/", origin.local_addr().unwrap()))
+                .timeout(Duration::from_secs(3))
+                .body(AsyncBody::default())
+                .unwrap();
+            let result = client.send(request).await;
+            assert_no_direct_connection(&origin);
+            let error = result.err().expect("request should fail when the proxy is unavailable");
+            assert_connect_error(&error);
+            assert!(
+                error.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|error| error.kind() == std::io::ErrorKind::ConnectionRefused)
+                }),
+                "expected the proxy connection to be refused, got {error:#}"
+            );
+        });
+    }
+
+    fn assert_connect_error(error: &anyhow::Error) {
+        let reqwest_error = error
+            .downcast_ref::<reqwest::Error>()
+            .unwrap_or_else(|| panic!("expected a reqwest error, got {error:#}"));
+        assert!(
+            reqwest_error.is_connect() && !reqwest_error.is_timeout(),
+            "expected a connection failure, not a timeout, got {error:#}"
+        );
+    }
+
+    #[test]
+    fn test_proxy_invalid_uri_is_rejected() {
+        let proxy = Url::parse("socks://127.0.0.1:20170").unwrap();
+        assert!(ReqwestClient::proxy_and_user_agent(Some(proxy), "test").is_err());
     }
 }

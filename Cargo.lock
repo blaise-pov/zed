@@ -15347,6 +15347,7 @@ dependencies = [
  "http_client_tls",
  "log",
  "regex",
+ "smol",
  "tokio",
  "zed-reqwest",
 ]
