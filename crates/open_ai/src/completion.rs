@@ -1400,9 +1400,15 @@ pub(crate) fn response_error_category(
     status: Option<StatusCode>,
     message: &str,
 ) -> ProviderErrorCategory {
-    code.and_then(response_error_category_from_discriminator)
-        .or_else(|| error_type.and_then(response_error_category_from_discriminator))
-        .unwrap_or_else(|| match status {
+    let code_category = code.and_then(response_error_category_from_discriminator);
+    let type_category = error_type.and_then(response_error_category_from_discriminator);
+    if code == Some("usage_limit_reached")
+        && type_category == Some(ProviderErrorCategory::PaymentRequired)
+    {
+        return ProviderErrorCategory::PaymentRequired;
+    }
+
+    code_category.or(type_category).unwrap_or_else(|| match status {
             None | Some(StatusCode::BAD_REQUEST)
                 if matches!(
                     message
@@ -3218,6 +3224,41 @@ mod tests {
                 ProviderErrorCategory::PaymentRequired,
                 "{code}"
             );
+        }
+    }
+
+    #[test]
+    fn responses_stream_billing_overrides_conflicting_usage_limit() {
+        for billing in ["insufficient_quota", "billing_error"] {
+            for (code, error_type) in [
+                ("usage_limit_reached", billing),
+                (billing, "usage_limit_reached"),
+            ] {
+                let event = serde_json::from_value::<ResponsesStreamEvent>(json!({
+                    "type": "error",
+                    "error": {
+                        "code": code,
+                        "type": error_type,
+                        "message": "The usage limit has been reached"
+                    }
+                }))
+                .expect("nested conflicting usage limit error event");
+
+                let mut mapper = OpenAiResponseEventMapper::new(OPEN_AI_PROVIDER_ID);
+                let mapped = mapper.map_event(event);
+                assert_eq!(mapped.len(), 1);
+                assert!(
+                    matches!(
+                        mapped.first(),
+                        Some(Err(LanguageModelCompletionError::ProviderRejection {
+                            code: Some(reported_code),
+                            category: ProviderErrorCategory::PaymentRequired,
+                            ..
+                        })) if reported_code == code
+                    ),
+                    "code={code}, type={error_type}"
+                );
+            }
         }
     }
 
