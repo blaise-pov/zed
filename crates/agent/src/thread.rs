@@ -6712,6 +6712,10 @@ impl Thread {
         use LanguageModelCompletionError::*;
 
         match error {
+            ProviderRejection {
+                category: ProviderErrorCategory::PaymentRequired,
+                ..
+            } => None,
             // Rate limits park the turn: poll adaptively within the policy's budget.
             ProviderRejection {
                 category: ProviderErrorCategory::RateLimit,
@@ -13655,6 +13659,30 @@ mod tests {
             Some(Duration::from_secs(30))
         );
         assert_eq!(strategy.delay_after(&error, 9), None);
+    }
+
+    #[test]
+    fn test_billing_never_retries() {
+        use http_client::StatusCode;
+
+        for status in [
+            None,
+            Some(StatusCode::PAYMENT_REQUIRED),
+            Some(StatusCode::SERVICE_UNAVAILABLE),
+        ] {
+            for retry_after in [None, Some(Duration::from_secs(3))] {
+                let error = LanguageModelCompletionError::from_provider_response(
+                    "ChatGPT".to_string().into(),
+                    status,
+                    Some("usage_limit_reached".to_string()),
+                    "HTTP request failed: error sending request for url: client error (Connect)"
+                        .to_string(),
+                    retry_after,
+                    ProviderErrorCategory::PaymentRequired,
+                );
+                assert_eq!(Thread::retry_strategy_for(&error, parking_policy()), None);
+            }
+        }
     }
 
     #[test]

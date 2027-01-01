@@ -1402,8 +1402,9 @@ pub(crate) fn response_error_category(
 ) -> ProviderErrorCategory {
     let code_category = code.and_then(response_error_category_from_discriminator);
     let type_category = error_type.and_then(response_error_category_from_discriminator);
-    if code == Some("usage_limit_reached")
-        && type_category == Some(ProviderErrorCategory::PaymentRequired)
+    if status == Some(StatusCode::PAYMENT_REQUIRED)
+        || code_category == Some(ProviderErrorCategory::PaymentRequired)
+        || type_category == Some(ProviderErrorCategory::PaymentRequired)
     {
         return ProviderErrorCategory::PaymentRequired;
     }
@@ -3228,12 +3229,10 @@ mod tests {
     }
 
     #[test]
-    fn responses_stream_billing_overrides_conflicting_usage_limit() {
-        for billing in ["insufficient_quota", "billing_error"] {
-            for (code, error_type) in [
-                ("usage_limit_reached", billing),
-                (billing, "usage_limit_reached"),
-            ] {
+    fn responses_stream_billing_overrides_conflicting_limits() {
+        for limit in ["usage_limit_reached", "rate_limit_error", "rate_limit_exceeded"] {
+            let billing = "insufficient_quota";
+            for (code, error_type) in [(limit, billing), (billing, limit)] {
                 let event = serde_json::from_value::<ResponsesStreamEvent>(json!({
                     "type": "error",
                     "error": {
@@ -3260,6 +3259,31 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn http_billing_overrides_conflicting_usage_limit() {
+        let error = LanguageModelCompletionError::from(crate::RequestError::HttpResponseError {
+            provider: "ChatGPT".to_string(),
+            status_code: StatusCode::PAYMENT_REQUIRED,
+            body: json!({
+                "error": {
+                    "code": "usage_limit_reached",
+                    "type": "rate_limit_error",
+                    "message": "The usage limit has been reached"
+                }
+            })
+            .to_string(),
+            headers: Box::default(),
+        });
+        assert!(matches!(
+            error,
+            LanguageModelCompletionError::ProviderRejection {
+                category: ProviderErrorCategory::PaymentRequired,
+                ..
+            }
+        ));
+        assert!(!error.is_transient());
     }
 
     #[test]
